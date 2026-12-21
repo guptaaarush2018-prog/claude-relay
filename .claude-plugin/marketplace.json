@@ -1,0 +1,14 @@
+{
+  "name": "claude-tools",
+  "owner": {
+    "name": "guptaaarush2018-prog"
+  },
+  "plugins": [
+    {
+      "name": "relay",
+      "source": "./relay",
+      "description": "Picks the model per session and hands off before context gets expensive"
+    }
+  ],
+  "description": "relay, a Claude Code plugin that keeps long sessions cheap"
+}
