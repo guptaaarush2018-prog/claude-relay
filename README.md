@@ -33,18 +33,13 @@ Then type `/relay`. If it answers with a route and a context size, you're set. R
 
 ## What it could save
 
-Mostly it depends on how long your sessions run. Here's the arithmetic for a session that starts at 30k tokens and grows by 2k per step, with a handoff at 110k:
+About 60% of my own usage was Claude re-reading old context. When I took about five weeks of my session logs and simulated a handoff at 100k tokens, total usage came out roughly **19 to 30% lower**.
 
-| Steps | Context re-read without relay | With relay | Difference |
-|---|---|---|---|
-| 40 or fewer | same | same | none |
-| 60 | 5.3M tokens | 3.7M | 30% less |
-| 120 | 17.9M | 8.3M | 54% less |
-| 200 | 45.8M | 13.8M | 70% less |
+That's a simulation on one person's logs, so treat it as a rough guide. Long sessions gain the most, and sessions that never reach 100k gain nothing from handoffs. The model routing comes on top of that and isn't in the number: easy sessions run on Sonnet, minus one tiny Haiku call to make the choice.
 
-These are worked examples, not measurements, and they aren't the same as money off your bill. Re-read tokens are usually cached and cost less than new ones, writing the note costs a little, and the fresh context has to be cached again. If Claude Code would have compacted the session on its own, the gap is smaller too.
+You might think an earlier handoff would save more. I tried 50k, and it cost more, because every fresh start has to load the system prompt, tools and project notes again.
 
-The swap itself doesn't cost a model call. It goes through `/compact`, but relay answers with the note Claude already wrote, so there's no separate summary to pay for. Easy sessions also save by running on Sonnet, minus one tiny Haiku call to make the choice.
+The swap itself doesn't cost a model call. It goes through `/compact`, but relay answers with the note Claude already wrote, so there's no separate summary to pay for.
 
 ## Good to know
 
