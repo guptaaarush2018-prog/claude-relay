@@ -17,3 +17,18 @@ The memguard closes that killed Epoch's playtests mostly happened at a steady 6.
 Sampling while workers run is also in now.
 
 The gate used to need a 30 s pause on the first check of each cycle, because a single reading says nothing about growth. Now `wait_or_kill` wakes once a minute while the planner and the workers run and calls `swap_sampler`, which adds a reading to the same history and drops ones older than the window. When the cycle ends, the next load wait already has readings from the last few minutes, so the pause only happens when a run was shorter than about a minute. The sampler is off with `--no-swap-check`, `--max-swap-rise 0` or `--dry-run`. The sampler itself is covered by tests; it hasn't run in a live orchestrator cycle yet.
+
+## 2026-12-22 16:40: live check of the sampler, not yet possible
+
+I wanted to confirm from `~/Developer/Orchestrator/orchestrate.out` that the once-a-minute swap sampling from c9ad679 (15:19) works in a live cycle. It can't be confirmed yet: the running driver (pid 33016, `relay-orchestrate --workers 3 ... --until 2026-12-22T20:00`) started at 15:06:24, before the commit. Python loaded the script at start, so this process still runs the old gate, with the 30 s baseline pause and no sampling during worker runs. Nothing in the log after 15:19 says anything about the new code.
+
+What the log does show is the 2 GB threshold on the old code:
+
+```
+16:36 relay-orchestrate: busy: load 17.72 on 10 cores, free memory 69%, swap 7.5 GB (+2.1 GB in 5 min) (limits: load 15, free 12%, swap rise 2 GB); waiting 60 s
+16:37 relay-orchestrate: load back down after 1 min: load 11.08 on 10 cores, free memory 52%, swap 5.7 GB (+0.4 GB in 5 min)
+```
+
+The gate held for one minute at +2.1 GB, and released when the rise fell to +0.4 GB. Load was also 17.72 against a limit of 15, so this hold wasn't swap alone; I can't say the swap rise would have tripped it by itself. The 2 GB default still looks right: it held briefly on a real spike and let work resume within a minute. That is one event, so it is weak evidence.
+
+Left to do: restart the driver (not done here; the user's run is live), then check that no "busy" line follows a 30 s baseline pause and that the rise is computed from samples taken while workers ran.
