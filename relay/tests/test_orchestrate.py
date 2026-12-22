@@ -152,6 +152,115 @@ class Load(unittest.TestCase):
         self.assertEqual(result, ("stop", "STOP file found"))
 
 
+# (minute, swap used in MB) from ~/Developer/Orchestrator/load.log, 2026-12-22 14:42-14:58,
+# with 2 to 5 workers running. 14:56 has no line.
+LOG_SWAP = [(0, 13480.94), (1, 13027.44), (2, 13024.50), (3, 13436.00), (4, 12996.00),
+            (5, 13161.56), (6, 13238.00), (7, 13000.88), (8, 13809.88), (9, 13585.88),
+            (10, 13249.56), (11, 13129.56), (12, 13508.00), (13, 14486.31), (15, 14553.75),
+            (16, 14113.75)]
+
+
+class Swap(unittest.TestCase):
+    def test_parse(self):
+        out = "vm.swapusage: total = 14336.00M  used = 13105.56M  free = 1230.44M  (encrypted)"
+        self.assertEqual(orch.parse_swap_mb(out), 13105.56)
+        self.assertEqual(orch.parse_swap_mb("used = 2.50G"), 2560)
+        self.assertIsNone(orch.parse_swap_mb("nothing"))
+        self.assertIsNone(orch.parse_swap_mb(None))
+
+        def missing(cmd, **kw):
+            raise FileNotFoundError(cmd[0])
+        self.assertIsNone(orch.read_swap_mb(missing))
+
+    def wait(self, swaps, max_minutes=60, rise=2, history=None, start=0.0):
+        """Calm load and memory; swap readings from the list, last one repeated."""
+        swaps = list(swaps)
+        clock = [start]
+        naps = []
+
+        def pause(seconds, o, u):
+            naps.append(seconds)
+            clock[0] += seconds
+            return None
+
+        def read_swap():
+            return swaps.pop(0) if len(swaps) > 1 else swaps[0]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            result = orch.wait_for_load(1.5, 12, max_minutes, Path("."), None, read=lambda: (2.0, 10, 50),
+                                        pause=pause, max_swap_rise=rise, read_swap=read_swap,
+                                        history=[] if history is None else history, clock=lambda: clock[0])
+        return result, naps, out.getvalue()
+
+    def test_steady_baseline_passes(self):
+        # Today's 13-14.5 GB of swap, rising by up to 1.39 GB in 5 minutes, never blocks.
+        history = [(m * 60.0, mb) for m, mb in LOG_SWAP[:-1]]
+        result, naps, out = self.wait([LOG_SWAP[-1][1]], history=history, start=60.0 * LOG_SWAP[-1][0])
+        self.assertEqual(result, ("ok", None))
+        self.assertEqual(naps, [])
+
+    def test_replay_log_never_blocks(self):
+        history = []
+        worst = 0
+        for m, mb in LOG_SWAP:
+            history.append((m * 60.0, mb))
+            _, rise = orch.swap_rise(history, m * 60.0)
+            worst = max(worst, rise or 0)
+        self.assertAlmostEqual(worst, 14553.75 - 13129.56)  # 1.39 GB, at 14:57
+        self.assertLess(worst, 2 * 1024)
+
+    def test_first_call_takes_baseline(self):
+        result, naps, out = self.wait([13000, 13100])
+        self.assertEqual(result, ("ok", None))
+        self.assertEqual(naps, [orch.SWAP_BASELINE_SECONDS])
+        self.assertEqual(out, "")
+
+    def test_fast_rise_blocks_then_settles(self):
+        # 13 GB, then +3 GB within 30 s; it holds there and passes once the
+        # low reading leaves the 5-minute window.
+        result, naps, out = self.wait([13000, 16072])
+        self.assertEqual(result, ("ok", None))
+        self.assertEqual(naps[0], orch.SWAP_BASELINE_SECONDS)
+        self.assertTrue(all(n == 60 for n in naps[1:]))
+        self.assertGreaterEqual(len(naps) - 1, 4)
+        first = out.splitlines()[0]
+        self.assertIn("busy: load 2.00 on 10 cores, free memory 50%, swap 15.7 GB (+3.0 GB in 5 min)", first)
+        self.assertIn("swap rise 2 GB", first)
+        self.assertIn("load back down", out.splitlines()[-1])
+
+    def test_off_flag(self):
+        result, naps, out = self.wait([13000, 30000], rise=0)
+        self.assertEqual(result, ("ok", None))
+        self.assertEqual(naps, [])
+        args = []
+        orig = orch.wait_for_load
+
+        def fake(*a, **kw):
+            args.append(kw.get("max_swap_rise"))
+            return "stop", "test"
+        orch.wait_for_load = fake
+        self.addCleanup(setattr, orch, "wait_for_load", orig)
+        for flags in (["--no-swap-check"], ["--max-swap-rise", "3"]):
+            d = Path(tempfile.mkdtemp())  # own folder each time: the lock outlives main()
+            (d / "RULES.md").write_text("r")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                orch.main(["--dir", str(d), "--handoffs", str(d / "h"), "--usage", str(d / "none.json")] + flags)
+        self.assertEqual(args, [0, 3.0])
+
+    def test_max_wait_still_ends(self):
+        # Swap keeps climbing 3 GB a minute: the wait gives up after max_minutes.
+        climb = [13000 + 3072 * i for i in range(20)]
+        result, naps, out = self.wait(climb, max_minutes=3)
+        self.assertEqual(result, ("high", None))
+        self.assertEqual(naps, [orch.SWAP_BASELINE_SECONDS, 60, 60, 60])
+        self.assertIn("load still high after 3 min", out)
+
+    def test_no_reading_is_not_held_against_it(self):
+        result, naps, out = self.wait([None])
+        self.assertEqual(result, ("ok", None))
+        self.assertEqual(naps, [])
+
+
 class Validate(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp()).resolve()

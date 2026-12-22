@@ -12,7 +12,9 @@ STOP exists in the orchestrator folder or the --until time has passed.
 
 Before each cycle it also waits while the Mac is busy: 1-minute load above
 --max-load-factor times the core count, or free memory (memory_pressure) under
---min-free-mem percent. After --load-wait-minutes it goes on with one worker.
+--min-free-mem percent, or swap (sysctl vm.swapusage) that grew by more than
+--max-swap-rise GB over the last few minutes. After --load-wait-minutes it goes
+on with one worker.
 
 Start:  nohup relay-orchestrate > ~/Developer/Orchestrator/orchestrate.out 2>&1 &
 Stop:   touch ~/Developer/Orchestrator/STOP
@@ -37,6 +39,9 @@ FAIL_SLEEP_MINUTES = 30
 LIMITED_SLEEP_MINUTES = 20
 LOAD_POLL_SECONDS = 60
 FREE_PATTERN = re.compile(r"free percentage:\s*(\d+(?:\.\d+)?)\s*%", re.I)
+SWAP_PATTERN = re.compile(r"used\s*=\s*(\d+(?:\.\d+)?)([KMG])", re.I)
+SWAP_WINDOW_SECONDS = 5 * 60   # swap growth is measured over this window
+SWAP_BASELINE_SECONDS = 30     # with no recent reading, take a second one this long after the first
 
 
 def say(msg):
@@ -123,6 +128,35 @@ def read_load():
     return load, os.cpu_count() or 1, read_free_pct()
 
 
+def parse_swap_mb(text):
+    """Swap used in MB from `sysctl vm.swapusage` output, or None."""
+    m = SWAP_PATTERN.search(text or "")
+    if not m:
+        return None
+    return float(m.group(1)) * {"K": 1 / 1024, "M": 1, "G": 1024}[m.group(2).upper()]
+
+
+def read_swap_mb(run=subprocess.run):
+    try:
+        out = run(["sysctl", "vm.swapusage"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_swap_mb(out)
+
+
+def swap_rise(history, now, window=SWAP_WINDOW_SECONDS):
+    """Drop readings older than the window from history, a list of (time, MB).
+    Return (current MB, rise in MB over the lowest reading in the window), or
+    (current, None) when no reading is at least SWAP_BASELINE_SECONDS old."""
+    history[:] = [(t, mb) for t, mb in history if now - t <= window]
+    if not history:
+        return None, None
+    current = history[-1][1]
+    if not any(now - t >= SWAP_BASELINE_SECONDS for t, _ in history):
+        return current, None
+    return current, current - min(mb for _, mb in history)
+
+
 def load_ok(load, cores, free_pct, load_factor, min_free):
     """True when the machine has room for more work. A load factor of 0 or less
     turns the load check off; a free memory reading of None is not held against it."""
@@ -133,28 +167,56 @@ def load_ok(load, cores, free_pct, load_factor, min_free):
     return True
 
 
-def load_text(load, cores, free_pct):
+def load_text(load, cores, free_pct, swap=None):
+    """swap is None (check off) or (MB used or None, rise in MB or None)."""
     free = "?" if free_pct is None else f"{free_pct:g}%"
-    return f"load {load:.2f} on {cores} cores, free memory {free}"
+    text = f"load {load:.2f} on {cores} cores, free memory {free}"
+    if swap is not None:
+        used, rise = swap
+        text += ", swap " + ("?" if used is None else f"{used / 1024:.1f} GB")
+        if rise is not None:
+            text += f" (+{rise / 1024:.1f} GB in {SWAP_WINDOW_SECONDS // 60} min)"
+    return text
 
 
-def wait_for_load(load_factor, min_free, max_minutes, orch, until, read=None, pause=None):
-    """Wait until load_ok. Return ("ok", None), ("high", None) after max_minutes,
-    or ("stop", reason) when STOP or --until comes first."""
+def wait_for_load(load_factor, min_free, max_minutes, orch, until, read=None, pause=None,
+                  max_swap_rise=0, read_swap=None, history=None, clock=None):
+    """Wait until load_ok and swap has not grown by more than max_swap_rise GB
+    in the last SWAP_WINDOW_SECONDS (0 turns the swap check off). history keeps
+    swap readings between calls. Return ("ok", None), ("high", None) after
+    max_minutes, or ("stop", reason) when STOP or --until comes first."""
     read, pause = read or read_load, pause or nap
-    polls = 0
+    read_swap, clock = read_swap or read_swap_mb, clock or time.time
+    history = [] if history is None else history
+    polls, baseline_taken = 0, False
     while True:
         load, cores, free = read()
+        swap, swap_good = None, True
+        if max_swap_rise > 0:
+            used, now = read_swap(), clock()
+            if used is not None:
+                history.append((now, used))
+            swap = (used, swap_rise(history, now)[1]) if used is not None else (None, None)
+            if used is not None and swap[1] is None and not baseline_taken:
+                # One reading says nothing about growth: take a second one shortly.
+                baseline_taken = True
+                reason = pause(SWAP_BASELINE_SECONDS, orch, until)
+                if reason:
+                    return "stop", reason
+                continue
+            swap_good = swap[1] is None or swap[1] <= max_swap_rise * 1024
         waited = polls * LOAD_POLL_SECONDS / 60
-        if load_ok(load, cores, free, load_factor, min_free):
+        text = load_text(load, cores, free, swap)
+        if load_ok(load, cores, free, load_factor, min_free) and swap_good:
             if polls:
-                say(f"load back down after {waited:g} min: {load_text(load, cores, free)}")
+                say(f"load back down after {waited:g} min: {text}")
             return "ok", None
         if waited >= max_minutes:
-            say(f"load still high after {waited:g} min ({load_text(load, cores, free)}); going on with one worker")
+            say(f"load still high after {waited:g} min ({text}); going on with one worker")
             return "high", None
-        say(f"busy: {load_text(load, cores, free)} (limits: load {load_factor * cores:g}, "
-            f"free {min_free:g}%); waiting {LOAD_POLL_SECONDS} s")
+        swap_limit = f", swap rise {max_swap_rise:g} GB" if max_swap_rise > 0 else ""
+        say(f"busy: {text} (limits: load {load_factor * cores:g}, "
+            f"free {min_free:g}%{swap_limit}); waiting {LOAD_POLL_SECONDS} s")
         reason = pause(LOAD_POLL_SECONDS, orch, until)
         if reason:
             return "stop", reason
@@ -400,6 +462,9 @@ def main(argv=None):
     ap.add_argument("--max-load-factor", type=float, default=1.5,
                     help="wait while the 1-minute load is above this times the core count; 0 turns it off (default 1.5)")
     ap.add_argument("--min-free-mem", type=float, default=12, help="wait while free memory is under this %% (default 12)")
+    ap.add_argument("--max-swap-rise", type=float, default=2,
+                    help="wait while swap grew by more than this many GB in the last 5 minutes; 0 turns it off (default 2)")
+    ap.add_argument("--no-swap-check", action="store_true", help="leave swap out of the load wait")
     ap.add_argument("--load-wait-minutes", type=float, default=60,
                     help="most minutes to wait for the load to drop, then run one worker (default 60)")
     ap.add_argument("--until", help="stop after this local date or time, e.g. 2027-01-12 or 2027-01-12T18:00")
@@ -426,6 +491,8 @@ def main(argv=None):
     log_md, next_json, state = orch / "LOG.md", orch / "next.json", orch / "last-reports.json"
     relay_run = find_relay_run()
     fails = 0
+    swap_history = []
+    max_swap_rise = 0 if args.no_swap_check else args.max_swap_rise
     while True:
         reason = should_stop(orch, until)
         if reason:
@@ -444,7 +511,8 @@ def main(argv=None):
 
         workers = args.workers
         if not args.dry_run:
-            status, reason = wait_for_load(args.max_load_factor, args.min_free_mem, args.load_wait_minutes, orch, until)
+            status, reason = wait_for_load(args.max_load_factor, args.min_free_mem, args.load_wait_minutes, orch, until,
+                                           max_swap_rise=max_swap_rise, history=swap_history)
             if status == "stop":
                 say(f"stopping: {reason}")
                 return 0
