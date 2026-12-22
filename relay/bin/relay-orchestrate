@@ -13,7 +13,8 @@ STOP exists in the orchestrator folder or the --until time has passed.
 Before each cycle it also waits while the Mac is busy: 1-minute load above
 --max-load-factor times the core count, or free memory (memory_pressure) under
 --min-free-mem percent, or swap (sysctl vm.swapusage) that grew by more than
---max-swap-rise GB over the last few minutes. After --load-wait-minutes it goes
+--max-swap-rise GB over the last few minutes (sampled once a minute while the
+planner and workers run, too). After --load-wait-minutes it goes
 on with one worker.
 
 Start:  nohup relay-orchestrate > ~/Developer/Orchestrator/orchestrate.out 2>&1 &
@@ -325,14 +326,14 @@ def plan_prompt(orch, handoffs, workers, reports):
 End with two lines: what you changed in PROJECTS.md, and the tasks you picked."""
 
 
-def run_planner(orch, prompt, minutes, claude="claude"):
+def run_planner(orch, prompt, minutes, claude="claude", tick=None):
     """Run the planning session; return (ok, message)."""
     log = orch / "planner.log"
     try:
         with open(log, "w") as out:
             p = subprocess.Popen([claude, "-p", prompt, "--model", "opus", "--permission-mode", "auto"],
                                  cwd=orch, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-            code = wait_or_kill(p, minutes * 60)
+            code = wait_or_kill(p, minutes * 60, tick)
     except OSError as e:
         return False, f"could not start claude: {e}"
     if code != 0:
@@ -340,9 +341,18 @@ def run_planner(orch, prompt, minutes, claude="claude"):
     return True, "ok"
 
 
-def wait_or_kill(p, seconds):
+def wait_or_kill(p, seconds, tick=None, every=LOAD_POLL_SECONDS):
+    """Wait up to seconds for p, calling tick() every `every` seconds while it runs."""
+    deadline = time.time() + seconds
     try:
-        return p.wait(timeout=seconds)
+        while True:
+            left = deadline - time.time()
+            try:
+                return p.wait(timeout=max(0.01, min(left, every) if tick else left))
+            except subprocess.TimeoutExpired:
+                if not tick or time.time() >= deadline:
+                    raise
+                tick()
     except subprocess.TimeoutExpired:
         try:
             os.killpg(p.pid, signal.SIGTERM)
@@ -356,7 +366,20 @@ def wait_or_kill(p, seconds):
         return "timeout"
 
 
-def run_workers(tasks, relay_run, minutes):
+def swap_sampler(history, read_swap=None, clock=None):
+    """Return a tick() that adds a swap reading to history and drops old ones,
+    so the next load wait already has a baseline and needs no 30 s pause."""
+    read_swap, clock = read_swap or read_swap_mb, clock or time.time
+
+    def tick():
+        used, now = read_swap(), clock()
+        if used is not None:
+            history.append((now, used))
+        swap_rise(history, now)  # trims readings older than the window
+    return tick
+
+
+def run_workers(tasks, relay_run, minutes, tick=None):
     """Launch every task with relay-run, wait for all; return [(task, code, minutes)]."""
     procs = []
     for t in tasks:
@@ -368,7 +391,7 @@ def run_workers(tasks, relay_run, minutes):
     results = []
     for t, p, start in procs:
         left = max(1, deadline_for[id(p)] - time.time())
-        code = wait_or_kill(p, left)
+        code = wait_or_kill(p, left, tick)
         results.append((t, code, (time.time() - start) / 60))
         say(f"finished {t['title']}: exit {code}")
     return results
@@ -493,6 +516,7 @@ def main(argv=None):
     fails = 0
     swap_history = []
     max_swap_rise = 0 if args.no_swap_check else args.max_swap_rise
+    tick = swap_sampler(swap_history) if max_swap_rise > 0 and not args.dry_run else None
     while True:
         reason = should_stop(orch, until)
         if reason:
@@ -530,7 +554,7 @@ def main(argv=None):
         except FileNotFoundError:
             pass
         say("planning")
-        ok, msg = run_planner(orch, plan_prompt(orch, handoffs, workers, reports), PLAN_MINUTES)
+        ok, msg = run_planner(orch, plan_prompt(orch, handoffs, workers, reports), PLAN_MINUTES, tick=tick)
         tasks, problems = [], []
         if ok:
             try:
@@ -564,7 +588,7 @@ def main(argv=None):
                 return 0
             continue
 
-        results = run_workers(tasks, relay_run, args.worker_minutes)
+        results = run_workers(tasks, relay_run, args.worker_minutes, tick=tick)
         now = datetime.now()
         lines, limited = [], False
         for t, code, mins in results:

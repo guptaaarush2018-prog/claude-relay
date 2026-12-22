@@ -5,6 +5,7 @@ A fake `claude` on PATH stands in for both the planner and the workers, so nothi
 import io
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -160,7 +161,66 @@ LOG_SWAP = [(0, 13480.94), (1, 13027.44), (2, 13024.50), (3, 13436.00), (4, 1299
             (16, 14113.75)]
 
 
+# First swap reading of each minute in ~/Library/Logs/memguard.log, 2026-12-22
+# 14:20-14:29: the burst in which swap ran from 11 GB to 16 GB and browsers were closed.
+# (seconds after 14:00, GB used)
+MEMGUARD_BURST = [(1226, 11.2), (1297, 11.4), (1343, 11.7), (1405, 11.5), (1457, 11.9),
+                  (1530, 14.3), (1570, 14.3), (1648, 15.3), (1707, 16.1), (1754, 14.5)]
+
+
 class Swap(unittest.TestCase):
+    def test_replay_memguard_burst(self):
+        # 1 and 2 GB hold from 14:25:30, as swap jumps to 14.3 GB; 3 GB only at
+        # 14:27:28 with swap already at 15.3 GB. That is why the default is 2.
+        def first_hold(limit_gb):
+            history = []
+            for t, gb in MEMGUARD_BURST:
+                history.append((float(t), gb * 1024))
+                _, rise = orch.swap_rise(history, float(t))
+                if rise is not None and rise > limit_gb * 1024:
+                    return t
+        self.assertEqual(first_hold(1), 1530)
+        self.assertEqual(first_hold(2), 1530)
+        self.assertEqual(first_hold(3), 1648)
+
+    def test_default_is_two(self):
+        args = []
+        orig = orch.wait_for_load
+        orch.wait_for_load = lambda *a, **kw: (args.append(kw.get("max_swap_rise")), ("stop", "test"))[1]
+        self.addCleanup(setattr, orch, "wait_for_load", orig)
+        d = Path(tempfile.mkdtemp())
+        (d / "RULES.md").write_text("r")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            orch.main(["--dir", str(d), "--handoffs", str(d / "h"), "--usage", str(d / "none.json")])
+        self.assertEqual(args, [2])
+
+    def test_sampler_feeds_history_and_skips_baseline(self):
+        # Readings taken while workers ran give the next wait its baseline: no 30 s pause.
+        history, clock = [], [0.0]
+        readings = iter([13000, None, 13100, 13200])
+        tick = orch.swap_sampler(history, read_swap=lambda: next(readings), clock=lambda: clock[0])
+        for _ in range(4):
+            tick()
+            clock[0] += 60
+        self.assertEqual(history, [(0.0, 13000), (120.0, 13100), (180.0, 13200)])
+        clock[0] = 400.0  # the 0 s reading has left the 5-minute window
+        tick_none = orch.swap_sampler(history, read_swap=lambda: None, clock=lambda: clock[0])
+        tick_none()
+        self.assertEqual(history, [(120.0, 13100), (180.0, 13200)])
+        result, naps, out = self.wait([13250], history=history, start=410.0)
+        self.assertEqual(result, ("ok", None))
+        self.assertEqual(naps, [])
+
+    def test_wait_or_kill_ticks_while_running(self):
+        p = subprocess.Popen(["sleep", "0.35"])
+        ticks = []
+        code = orch.wait_or_kill(p, 10, tick=lambda: ticks.append(1), every=0.1)
+        self.assertEqual(code, 0)
+        self.assertGreaterEqual(len(ticks), 2)
+        p = subprocess.Popen(["sleep", "5"], start_new_session=True)
+        self.assertEqual(orch.wait_or_kill(p, 0.3, tick=lambda: None, every=0.1), -15)  # SIGTERM at the deadline
+        self.assertEqual(orch.wait_or_kill(subprocess.Popen(["true"]), 5), 0)
+
     def test_parse(self):
         out = "vm.swapusage: total = 14336.00M  used = 13105.56M  free = 1230.44M  (encrypted)"
         self.assertEqual(orch.parse_swap_mb(out), 13105.56)
