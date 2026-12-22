@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Keep work on your projects going while you are away.
+
+Each cycle runs a fresh planning session (claude -p, Opus) in the orchestrator
+folder. It reads RULES.md, PROJECTS.md, the tail of LOG.md and the reports of
+the workers that finished last cycle, updates PROJECTS.md, writes one handoff
+notes file per task and lists them in next.json. This script checks that list
+and runs each task with relay-run in parallel, then logs the results to LOG.md.
+
+It waits out the account limits using ~/.claude/relay/usage.json and stops when
+STOP exists in the orchestrator folder or the --until time has passed.
+
+Before each cycle it also waits while the Mac is busy: 1-minute load above
+--max-load-factor times the core count, or free memory (memory_pressure) under
+--min-free-mem percent. After --load-wait-minutes it goes on with one worker.
+
+Start:  nohup relay-orchestrate > ~/Developer/Orchestrator/orchestrate.out 2>&1 &
+Stop:   touch ~/Developer/Orchestrator/STOP
+"""
+import argparse
+import atexit
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+MODELS = ("opus", "sonnet")
+LIMIT_PATTERN = re.compile(r"usage limit|rate limit|hit your limit|limit reached|limit will reset|429", re.I)
+PLAN_MINUTES = 30
+FAIL_SLEEP_MINUTES = 30
+LIMITED_SLEEP_MINUTES = 20
+LOAD_POLL_SECONDS = 60
+FREE_PATTERN = re.compile(r"free percentage:\s*(\d+(?:\.\d+)?)\s*%", re.I)
+
+
+def say(msg):
+    print(f"{datetime.now():%Y-%m-%d %H:%M} relay-orchestrate: {msg}", flush=True)
+
+
+# ---------- usage ----------
+
+def parse_time(text):
+    """ISO time (with Z or offset) to epoch seconds."""
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def read_usage(path):
+    """Return {kind: (percent, resets_epoch or None)}, or {} when there is no reading.
+    A reading whose window has already reset counts as 0%."""
+    try:
+        with open(path) as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    now = time.time()
+    out = {}
+    for limit in seen.get("rateLimits", []) or []:
+        try:
+            kind = limit["kind"]
+            pct = float(limit.get("percentUsed") or 0)
+            resets = parse_time(limit["resetsAt"]) if limit.get("resetsAt") else None
+        except (KeyError, TypeError, ValueError):
+            continue
+        if resets is not None and resets <= now:
+            pct = 0.0
+        out[kind] = (pct, resets)
+    return out
+
+
+def usage_wait_until(usage, five_hour_stop, seven_day_stop, margin=180):
+    """Epoch time to sleep until, or None when work may go on."""
+    wait = None
+    for kind, stop in (("five_hour", five_hour_stop), ("seven_day", seven_day_stop)):
+        if kind not in usage:
+            continue
+        pct, resets = usage[kind]
+        if pct >= stop and resets:
+            until = resets + margin
+            wait = until if wait is None else max(wait, until)
+    return wait
+
+
+def usage_text(usage):
+    if not usage:
+        return "no reading"
+    parts = []
+    for kind, (pct, resets) in usage.items():
+        text = f"{kind} {pct:g}%"
+        if resets:
+            text += f" (resets {datetime.fromtimestamp(resets):%m-%d %H:%M})"
+        parts.append(text)
+    return ", ".join(parts)
+
+
+# ---------- machine load ----------
+
+def parse_free_pct(text):
+    """Free memory % from memory_pressure output, or None."""
+    m = FREE_PATTERN.search(text or "")
+    return float(m.group(1)) if m else None
+
+
+def read_free_pct(run=subprocess.run):
+    try:
+        out = run(["memory_pressure"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_free_pct(out)
+
+
+def read_load():
+    """Return (1-minute load, cores, free memory % or None)."""
+    try:
+        load = os.getloadavg()[0]
+    except OSError:
+        load = 0.0
+    return load, os.cpu_count() or 1, read_free_pct()
+
+
+def load_ok(load, cores, free_pct, load_factor, min_free):
+    """True when the machine has room for more work. A load factor of 0 or less
+    turns the load check off; a free memory reading of None is not held against it."""
+    if load_factor > 0 and load > load_factor * cores:
+        return False
+    if free_pct is not None and free_pct < min_free:
+        return False
+    return True
+
+
+def load_text(load, cores, free_pct):
+    free = "?" if free_pct is None else f"{free_pct:g}%"
+    return f"load {load:.2f} on {cores} cores, free memory {free}"
+
+
+def wait_for_load(load_factor, min_free, max_minutes, orch, until, read=None, pause=None):
+    """Wait until load_ok. Return ("ok", None), ("high", None) after max_minutes,
+    or ("stop", reason) when STOP or --until comes first."""
+    read, pause = read or read_load, pause or nap
+    polls = 0
+    while True:
+        load, cores, free = read()
+        waited = polls * LOAD_POLL_SECONDS / 60
+        if load_ok(load, cores, free, load_factor, min_free):
+            if polls:
+                say(f"load back down after {waited:g} min: {load_text(load, cores, free)}")
+            return "ok", None
+        if waited >= max_minutes:
+            say(f"load still high after {waited:g} min ({load_text(load, cores, free)}); going on with one worker")
+            return "high", None
+        say(f"busy: {load_text(load, cores, free)} (limits: load {load_factor * cores:g}, "
+            f"free {min_free:g}%); waiting {LOAD_POLL_SECONDS} s")
+        reason = pause(LOAD_POLL_SECONDS, orch, until)
+        if reason:
+            return "stop", reason
+        polls += 1
+
+
+# ---------- next.json ----------
+
+def validate_tasks(data, home, max_tasks):
+    """Return (tasks, problems). Bad tasks are dropped, not fatal."""
+    problems = []
+    if not isinstance(data, list):
+        return [], ["next.json is not a list"]
+    home = Path(home).resolve()
+    tasks, seen = [], set()
+    for i, t in enumerate(data):
+        where = f"task {i + 1}"
+        if not isinstance(t, dict):
+            problems.append(f"{where}: not an object")
+            continue
+        d, model, notes = t.get("dir"), t.get("model"), t.get("notes")
+        title = str(t.get("title") or "").strip() or (Path(notes).stem if isinstance(notes, str) else "")
+        if not isinstance(d, str) or not d:
+            problems.append(f"{where}: no dir")
+            continue
+        dpath = Path(os.path.expanduser(d)).resolve()
+        if not dpath.is_dir():
+            problems.append(f"{where}: no folder {d}")
+            continue
+        if dpath == home or home not in dpath.parents:
+            problems.append(f"{where}: {d} is not inside the home folder")
+            continue
+        if model not in MODELS:
+            problems.append(f"{where}: model must be opus or sonnet, not {model!r}")
+            continue
+        if not isinstance(notes, str) or not notes.endswith(".md"):
+            problems.append(f"{where}: notes must be a .md file")
+            continue
+        npath = Path(os.path.expanduser(notes)).resolve()
+        if not npath.is_file():
+            problems.append(f"{where}: no notes file {notes}")
+            continue
+        if dpath in seen:
+            problems.append(f"{where}: {d} already has a task this cycle")
+            continue
+        if len(tasks) >= max_tasks:
+            problems.append(f"{where}: over the limit of {max_tasks} workers")
+            continue
+        seen.add(dpath)
+        tasks.append({"dir": str(dpath), "model": model, "notes": str(npath), "title": title})
+    return tasks, problems
+
+
+# ---------- LOG.md ----------
+
+def short_home(path, home):
+    home = str(Path(home).resolve())
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def log_line(when, task, code, minutes, home):
+    log = task["notes"][:-3] + ".log"
+    title = task["title"].replace("|", "/")
+    return (f"- {when:%Y-%m-%d %H:%M} | {short_home(task['dir'], home)} | {title} | {task['model']} | "
+            f"exit {code} | {minutes:.0f} min | {short_home(log, home)}")
+
+
+def usage_line(when, usage):
+    return f"- {when:%Y-%m-%d %H:%M} | usage: {usage_text(usage)}"
+
+
+def append_log(path, lines):
+    with open(path, "a") as f:
+        for line in lines:
+            f.write(line + "\n")
+
+
+def hit_limit(log_path, code):
+    """True when a worker looks like it stopped on a usage or rate limit."""
+    if code == 0:
+        return False
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 3000))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return False
+    return bool(LIMIT_PATTERN.search(tail))
+
+
+# ---------- planning ----------
+
+def plan_prompt(orch, handoffs, workers, reports):
+    report_text = "\n".join(f"- {r}" for r in reports) if reports else "- none (first cycle)"
+    return f"""You are the orchestrator for the user's projects. The user is away; nobody will answer questions. You plan only: do not do any project work yourself, and do not edit any project folder.
+
+1. Read {orch}/RULES.md, {orch}/PROJECTS.md and the last 80 lines of {orch}/LOG.md (it may not exist yet).
+2. Read the reports of the workers that finished last cycle (read the last 60 lines of each; a log may be missing):
+{report_text}
+   Update PROJECTS.md: tick off the tasks they finished and add the follow-ups their reports suggest. A worker that stopped on a usage or rate limit did not finish; leave its task open so it is picked again.
+3. Pick up to {workers} tasks, each on a different project folder, favouring tasks that are clear, safe to do without the user, and verifiable. Respect the out-of-scope list in RULES.md. Pick fewer, or none, if nothing suitable is left.
+4. For each task write a handoff notes file in {handoffs}, named NNN-short-title.md with the next free number. Its first line after the title says: "Read {orch}/RULES.md first; it applies to you." Then these sections: Goal, State, Files (paths with line ranges where useful), Next steps (numbered, ending with how to tell it is done). Keep it under 500 words.
+5. Write {orch}/next.json as a JSON list of objects {{"dir": absolute project folder, "model": "opus" or "sonnet", "notes": absolute path of the notes file, "title": a few words}}. Use "sonnet" for clear, mechanical work and "opus" for design, unknown bugs, or anything touching saves, money or security. Write [] if there is nothing to do.
+
+End with two lines: what you changed in PROJECTS.md, and the tasks you picked."""
+
+
+def run_planner(orch, prompt, minutes, claude="claude"):
+    """Run the planning session; return (ok, message)."""
+    log = orch / "planner.log"
+    try:
+        with open(log, "w") as out:
+            p = subprocess.Popen([claude, "-p", prompt, "--model", "opus", "--permission-mode", "auto"],
+                                 cwd=orch, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+            code = wait_or_kill(p, minutes * 60)
+    except OSError as e:
+        return False, f"could not start claude: {e}"
+    if code != 0:
+        return False, f"planner exited {code}, see {log}"
+    return True, "ok"
+
+
+def wait_or_kill(p, seconds):
+    try:
+        return p.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                return p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+        except ProcessLookupError:
+            pass
+        return "timeout"
+
+
+def run_workers(tasks, relay_run, minutes):
+    """Launch every task with relay-run, wait for all; return [(task, code, minutes)]."""
+    procs = []
+    for t in tasks:
+        p = subprocess.Popen([relay_run, t["dir"], t["model"], t["notes"], t["title"]],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        procs.append((t, p, time.time()))
+        say(f"started {t['title']} in {t['dir']} ({t['model']})")
+    deadline_for = {id(p): start + minutes * 60 for _, p, start in procs}
+    results = []
+    for t, p, start in procs:
+        left = max(1, deadline_for[id(p)] - time.time())
+        code = wait_or_kill(p, left)
+        results.append((t, code, (time.time() - start) / 60))
+        say(f"finished {t['title']}: exit {code}")
+    return results
+
+
+# ---------- lock ----------
+
+def take_lock(path):
+    """Write our pid to path. Return False if a live copy already holds it."""
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            try:
+                pid = int(Path(path).read_text().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if pid and pid_alive(pid):
+                return False
+            try:  # stale lock from a copy that died without cleaning up
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            continue
+        with os.fdopen(fd, "w") as f:
+            f.write(str(os.getpid()))
+        atexit.register(drop_lock, path)
+        return True
+    return False
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def drop_lock(path):
+    try:
+        if Path(path).read_text().strip() == str(os.getpid()):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+# ---------- main loop ----------
+
+def parse_until(text):
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.astimezone()  # local time
+    return dt.timestamp()
+
+
+def should_stop(orch, until):
+    if (orch / "STOP").exists():
+        return "STOP file found"
+    if until is not None and time.time() >= until:
+        return "--until time has passed"
+    return None
+
+
+def nap(seconds, orch, until):
+    """Sleep in short steps so STOP still works. Return a stop reason or None."""
+    end = time.time() + seconds
+    while time.time() < end:
+        reason = should_stop(orch, until)
+        if reason:
+            return reason
+        time.sleep(min(60, max(0, end - time.time())))
+    return should_stop(orch, until)
+
+
+def find_relay_run():
+    here = Path(__file__).resolve().parent / "relay-run"
+    return str(here) if here.exists() else (shutil.which("relay-run") or "relay-run")
+
+
+def main(argv=None):
+    home = Path.home()
+    ap = argparse.ArgumentParser(prog="relay-orchestrate", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--workers", type=int, default=2, help="most tasks per cycle, each on its own project (default 2)")
+    ap.add_argument("--worker-minutes", type=float, default=90, help="wall-clock limit per worker (default 90)")
+    ap.add_argument("--five-hour-stop", type=float, default=90, help="pause at this five-hour usage %% (default 90)")
+    ap.add_argument("--seven-day-stop", type=float, default=97, help="pause at this weekly usage %% (default 97)")
+    ap.add_argument("--max-load-factor", type=float, default=1.5,
+                    help="wait while the 1-minute load is above this times the core count; 0 turns it off (default 1.5)")
+    ap.add_argument("--min-free-mem", type=float, default=12, help="wait while free memory is under this %% (default 12)")
+    ap.add_argument("--load-wait-minutes", type=float, default=60,
+                    help="most minutes to wait for the load to drop, then run one worker (default 60)")
+    ap.add_argument("--until", help="stop after this local date or time, e.g. 2027-01-12 or 2027-01-12T18:00")
+    ap.add_argument("--dir", default=str(home / "Developer/Orchestrator"), help="orchestrator folder (default ~/Developer/Orchestrator)")
+    ap.add_argument("--handoffs", default=str(home / ".claude/handoffs"), help="where notes files go (default ~/.claude/handoffs)")
+    ap.add_argument("--usage", default=str(home / ".claude/relay/usage.json"), help="relay's usage reading")
+    ap.add_argument("--dry-run", action="store_true", help="plan and check next.json, launch nothing; runs one cycle")
+    ap.add_argument("--once", action="store_true", help="run one cycle, then exit")
+    args = ap.parse_args(argv)
+
+    if args.dry_run:
+        args.once = True
+    orch, handoffs = Path(args.dir).expanduser(), Path(args.handoffs).expanduser()
+    until = parse_until(args.until) if args.until else None
+    if not (orch / "RULES.md").is_file():
+        print(f"relay-orchestrate: no RULES.md in {orch}", file=sys.stderr)
+        return 2
+    handoffs.mkdir(parents=True, exist_ok=True)
+    if not take_lock(orch / "orchestrate.lock"):
+        print(f"relay-orchestrate: another copy is running (see {orch / 'orchestrate.lock'})", file=sys.stderr)
+        return 1
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # runs atexit, so the lock goes
+
+    log_md, next_json, state = orch / "LOG.md", orch / "next.json", orch / "last-reports.json"
+    relay_run = find_relay_run()
+    fails = 0
+    while True:
+        reason = should_stop(orch, until)
+        if reason:
+            say(f"stopping: {reason}")
+            return 0
+
+        usage = read_usage(args.usage)
+        wake = usage_wait_until(usage, args.five_hour_stop, args.seven_day_stop)
+        if wake and not args.dry_run:
+            say(f"usage {usage_text(usage)}; sleeping until {datetime.fromtimestamp(wake):%m-%d %H:%M}")
+            reason = nap(wake - time.time(), orch, until)
+            if reason:
+                say(f"stopping: {reason}")
+                return 0
+            continue
+
+        workers = args.workers
+        if not args.dry_run:
+            status, reason = wait_for_load(args.max_load_factor, args.min_free_mem, args.load_wait_minutes, orch, until)
+            if status == "stop":
+                say(f"stopping: {reason}")
+                return 0
+            if status == "high":
+                workers = 1
+                append_log(log_md, [f"- {datetime.now():%Y-%m-%d %H:%M} | load still high after "
+                                    f"{args.load_wait_minutes:g} min; running one worker"])
+
+        try:
+            reports = json.loads(state.read_text())
+        except (OSError, ValueError):
+            reports = []
+        try:
+            next_json.unlink()
+        except FileNotFoundError:
+            pass
+        say("planning")
+        ok, msg = run_planner(orch, plan_prompt(orch, handoffs, workers, reports), PLAN_MINUTES)
+        tasks, problems = [], []
+        if ok:
+            try:
+                tasks, problems = validate_tasks(json.loads(next_json.read_text()), home, workers)
+            except (OSError, ValueError) as e:
+                ok, msg = False, f"bad or missing next.json: {e}"
+        for p in problems:
+            say(f"skipped {p}")
+        now = datetime.now()
+
+        if not ok or not tasks:
+            fails += 1
+            note = msg if not ok else "nothing to do"
+            append_log(log_md, [f"- {now:%Y-%m-%d %H:%M} | planner: {note}" + (f" ({'; '.join(problems)})" if problems else "")])
+            say(f"no tasks this cycle: {note}")
+            if args.once:
+                return 0 if ok else 1
+            if fails >= 3:
+                fails = 0
+                say(f"three empty cycles; sleeping {FAIL_SLEEP_MINUTES} min")
+                if nap(FAIL_SLEEP_MINUTES * 60, orch, until):
+                    return 0
+            continue
+        fails = 0
+
+        if args.dry_run:
+            append_log(log_md, [log_line(now, t, "dry-run", 0, home) for t in tasks] + [usage_line(now, usage)])
+            for t in tasks:
+                say(f"would run {t['title']} in {t['dir']} ({t['model']}) with {t['notes']}")
+            if args.once:
+                return 0
+            continue
+
+        results = run_workers(tasks, relay_run, args.worker_minutes)
+        now = datetime.now()
+        lines, limited = [], False
+        for t, code, mins in results:
+            line = log_line(now, t, code, mins, home)
+            if hit_limit(t["notes"][:-3] + ".log", code):
+                line += " | stopped on limit"
+                limited = True
+            lines.append(line)
+        usage = read_usage(args.usage)
+        append_log(log_md, lines + [usage_line(now, usage)])
+        state.write_text(json.dumps([t["notes"][:-3] + ".log" for t, _, _ in results]))
+
+        if args.once:
+            return 0
+        if limited and not usage_wait_until(usage, args.five_hour_stop, args.seven_day_stop):
+            # The reading may lag behind the limit the worker hit; give it time before planning again.
+            say(f"a worker hit a limit; sleeping {LIMITED_SLEEP_MINUTES} min")
+            if nap(LIMITED_SLEEP_MINUTES * 60, orch, until):
+                return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
