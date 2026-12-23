@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Flag habits that make writing read as machine-written. Code blocks and inline code are skipped.
+
+  prose-check README.md                 check a file
+  prose-check - <<'EOF' ... EOF         check text from stdin
+  prose-check notes.md --quiet          only the summary line
+
+Exits 1 when something is flagged, 0 when the text is clean.
+"""
+import argparse
+import re
+import statistics
+import sys
+
+# word -> plainer choice
+FANCY = {
+    'delve': 'look into', 'delves': 'looks into', 'leverage': 'use', 'leveraging': 'using', 'utilize': 'use',
+    'utilizes': 'uses', 'utilizing': 'using', 'robust': 'reliable, or say what it survives',
+    'seamless': 'say what actually happens', 'seamlessly': 'cut it', 'comprehensive': 'full, or cut it',
+    'crucial': 'important', 'pivotal': 'important', 'vital': 'important', 'streamline': 'simplify',
+    'empower': 'let', 'empowers': 'lets', 'facilitate': 'help', 'facilitates': 'helps', 'foster': 'encourage',
+    'elevate': 'improve', 'enhance': 'improve', 'enhances': 'improves', 'unlock': 'allow, or say what it enables',
+    'effortlessly': 'cut it', 'tapestry': 'cut it', 'testament': 'cut it', 'realm': 'area', 'landscape': 'field',
+    'myriad': 'many', 'plethora': 'many', 'cutting-edge': 'new, or name it', 'game-changer': 'cut it',
+    'meticulous': 'careful', 'meticulously': 'carefully', 'intricate': 'complex', 'nuanced': 'subtle',
+    'commence': 'start', 'endeavor': 'try', 'additionally': 'also, or cut it', 'furthermore': 'also, or cut it',
+    'moreover': 'also, or cut it', 'paramount': 'most important', 'bespoke': 'custom', 'holistic': 'whole',
+    'synergy': 'cut it', 'showcase': 'show', 'showcases': 'shows', 'harness': 'use', 'navigate': 'deal with',
+    'embark': 'start', 'underscores': 'shows', 'invaluable': 'useful',
+}
+
+STOCK = [
+    (r"\bit(?:'|’)?s worth noting\b|\bit is worth noting\b|\bit(?:'|’)?s important to note\b|\bit is important to note\b",
+     'cut the preamble and state the point'),
+    (r"\b(?:let(?:'|’)s|we(?:'|’)ll) dive in\b|\bdive into\b|\bdeep dive\b", 'say what you will cover, or just cover it'),
+    (r"\bhere(?:'|’)s the thing\b|\bhere(?:'|’)s why\b|\bthe short answer\b|\bthe bottom line\b", 'cut the setup'),
+    (r"\bat the end of the day\b|\bin today(?:'|’)s\b|\bin the world of\b|\bwhen it comes to\b", 'cut it'),
+    (r"^\s*(?:in summary|in conclusion|to summarize|to sum up|overall|ultimately)\b", 'drop the summary line'),
+    (r"\bi hope this helps\b|\blet me know if you have any (?:other )?questions\b|\bfeel free to\b|\bdon(?:'|’)t hesitate to\b",
+     'cut the sign-off'),
+    (r"^\s*(?:great|good|excellent) question\b|^\s*(?:certainly|absolutely|of course)[!,.]", 'start with the answer'),
+    (r"^\s*unfortunately,?\s", 'start with the answer itself'),
+    (r"\bnot only\b[^.]{1,80}\bbut also\b", 'say both things plainly'),
+    (r"\b(?:isn(?:'|’)t|is not|aren(?:'|’)t|are not|not) (?:just|only|merely) (?:about )?", '"not just X" framing: say what it is'),
+    (r"\bit(?:'|’)?s not [^.;]{1,50}[,;:—–-] (?:it(?:'|’)?s|but)\b", '"it\'s not X, it\'s Y" framing: say what it is'),
+    (r"\b(?:plays|play) a (?:crucial|key|vital|pivotal|significant) role\b|\bserves as a\b|\bstands as a\b", 'say what it does'),
+    (r"\bwhether you(?:'|’)re\b", 'name the actual reader'),
+    (r"\brest assured\b|\bneedless to say\b|\bit goes without saying\b", 'cut it'),
+    (r"\bnavigat(?:e|ing) the (?:complexities|challenges|world)\b", 'cut it'),
+]
+
+
+def strip_code(text):
+    text = re.sub(r'```.*?```', lambda m: '\n' * m.group(0).count('\n'), text, flags=re.S)
+    return re.sub(r'`[^`\n]+`', 'CODE', text)
+
+
+def sentences(text):
+    flat = re.sub(r'\s+', ' ', re.sub(r'^\s*(?:#+ |[-*•] |\d+\. |>\s?)', '', text))
+    return [s for s in re.split(r'(?<=[.!?])\s+(?=[A-Z"“(])', flat) if len(s.split()) > 2]
+
+
+def check(text):
+    text = strip_code(text)
+    lines = text.splitlines()
+    found = []
+
+    def flag(line_no, what, fix):
+        found.append((line_no, what, fix))
+
+    for n, line in enumerate(lines, 1):
+        if re.match(r'\s*\|', line):  # tables
+            continue
+        for dash in re.finditer(r'—|\s--\s|\s–\s', line):
+            flag(n, 'dash "' + dash.group(0).strip() + '"', 'use a comma, colon, parentheses or a new sentence')
+        for word in re.findall(r"[A-Za-z][A-Za-z-]+", line):
+            fix = FANCY.get(word.lower())
+            if fix:
+                flag(n, f'"{word}"', fix)
+        for pattern, fix in STOCK:
+            for m in re.finditer(pattern, line, flags=re.I):
+                flag(n, f'"{m.group(0).strip()}"', fix)
+        if re.match(r'\s*[-*•]\s+\*\*[^*]+\*\*\s*[:—–-]', line):
+            flag(n, 'bullet with a bold label', 'write a sentence, or drop the label')
+
+    prose = '\n'.join(l for l in lines if not re.match(r'\s*\|', l))
+    words = len(re.findall(r"[A-Za-z’']+", prose))
+    sents = sentences(prose)
+    lengths = [len(s.split()) for s in sents]
+    content = [l for l in lines if l.strip()]
+    bullets = sum(bool(re.match(r'\s*(?:[-*•]|\d+\.)\s', l)) for l in content)
+    headers = sum(bool(re.match(r'\s*#{1,6}\s', l)) for l in content)
+    triplets = len(re.findall(r"\b[\w-]+(?: [\w-]+)?, [\w-]+(?: [\w-]+)?,? (?:and|or) [\w-]+", prose))
+    openers = sum(bool(re.match(r'(?:additionally|moreover|furthermore|notably|importantly|ultimately|overall)\b', s, re.I))
+                  for s in sents)
+
+    stats = {'words': words, 'sentences': len(sents)}
+    if lengths:
+        stats['mean'] = round(statistics.mean(lengths), 1)
+        stats['sd'] = round(statistics.pstdev(lengths), 1)
+        stats['long'] = round(100 * sum(x >= 30 for x in lengths) / len(lengths))
+    if len(lengths) >= 8:
+        if stats['sd'] < 8:
+            flag(0, f'sentences are all about the same length (sd {stats["sd"]})',
+                 'let some run long with a because/so/which, keep others short')
+        if stats['mean'] < 14:
+            flag(0, f'sentences average {stats["mean"]} words', 'join related short sentences')
+    if content and len(content) >= 6 and bullets / len(content) > 0.25:
+        flag(0, f'{round(100 * bullets / len(content))}% of lines are bullets',
+             'keep lists for parallel items people scan; explain in paragraphs')
+    if headers and words < 400:
+        flag(0, f'{headers} header(s) in {words} words', 'short text needs no headers')
+    if triplets >= 3 and triplets * 1000 / words > 2:
+        flag(0, f'{triplets} lists of three', 'use the real number of items')
+    if openers >= 2:
+        flag(0, f'{openers} sentences open with Additionally/Moreover/etc.', 'cut the connective or use "also"')
+    return found, stats
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('file', nargs='?', default='-', help='file to check, or - for stdin')
+    parser.add_argument('--quiet', action='store_true', help='print only the summary line')
+    args = parser.parse_args()
+    try:
+        text = sys.stdin.read() if args.file == '-' else open(args.file, encoding='utf-8', errors='replace').read()
+    except OSError as e:
+        print(f'prose-check: {e.strerror}: {args.file}')
+        return 2
+    found, stats = check(text)
+    if not args.quiet:
+        for line_no, what, fix in sorted(found, key=lambda f: (f[0] == 0, f[0])):
+            where = f'line {line_no}' if line_no else 'overall'
+            print(f'{where}: {what} -> {fix}')
+    summary = f"{stats['words']} words, {stats['sentences']} sentences"
+    if 'mean' in stats:
+        summary += f", mean {stats['mean']} words, spread {stats['sd']}, {stats['long']}% over 30 words"
+    print(f'{len(found)} flagged ({summary})' if found else f'clean ({summary})')
+    return 1 if found else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

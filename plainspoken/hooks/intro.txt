@@ -1,0 +1,1 @@
+plainspoken: before writing anything people will read (README, PR, commit message, docs, email, post), load the plain-writing skill, then run `prose-check FILE` (or pipe the text in) and fix what it flags. In replies: answer first, use prose unless there are several parallel items, no headers in short answers.

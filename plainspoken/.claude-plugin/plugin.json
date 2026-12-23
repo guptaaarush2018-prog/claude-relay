@@ -1,0 +1,6 @@
+{
+  "name": "plainspoken",
+  "version": "0.1.0",
+  "author": { "name": "guptaaarush2018-prog" },
+  "description": "A writing guide built from pre-2022 human writing, and a checker that flags the habits that make text read as machine-written"
+}
