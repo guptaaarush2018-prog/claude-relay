@@ -1,0 +1,253 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11,<3.13"
+# dependencies = ["mlx-whisper", "numpy", "pillow", "yt-dlp"]
+# ///
+"""Watch and listen to a video or audio file: transcript, pace, pauses, loudness, muffled parts and key frames.
+
+  media-check final.mp4
+  media-check final.mp4 --from 0:30 --to 1:10 --frames 20
+  media-check 'https://www.youtube.com/watch?v=...'
+  media-check song.mp3 --no-transcript
+
+Writes transcript.txt, transcript.srt and frames.png to a temporary folder and prints a short report.
+Transcription runs on this Mac; the model is downloaded once. Needs ffmpeg.
+"""
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
+
+RATE = 16000
+LONG_PAUSE = 1.2  # seconds between words
+FAST, SLOW = 190, 105  # words per minute
+
+
+def clock(seconds):
+    minutes, rest = divmod(max(0, seconds), 60)
+    return f'{int(minutes)}:{rest:04.1f}'
+
+
+def seconds(text):
+    total = 0.0
+    for part in text.split(':'):
+        total = total * 60 + float(part)
+    return total
+
+
+def run(*command, binary=False):
+    done = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL)
+    if done.returncode:
+        sys.exit(f'media-check: {command[0]} failed: {done.stderr.decode(errors="replace").strip()[-600:]}')
+    return done.stdout if binary else done.stdout.decode(errors='replace') + done.stderr.decode(errors='replace')
+
+
+def download(url, folder):
+    import yt_dlp
+    options = {'outtmpl': os.path.join(folder, 'source.%(ext)s'), 'format': 'bv*[height<=720]+ba/b[height<=720]/b',
+               'quiet': True, 'no_warnings': True, 'noprogress': True, 'noplaylist': True}
+    try:
+        with yt_dlp.YoutubeDL(options) as y:
+            info = y.extract_info(url, download=True)
+            print(f'title: {info.get("title")}')
+            return info['requested_downloads'][0]['filepath']
+    except yt_dlp.utils.DownloadError as error:
+        sys.exit(f'media-check: could not download it: {error}')
+
+
+def spans(flags, step, shortest):
+    """Runs of True that last at least `shortest` seconds, as (start, end) in seconds."""
+    out, start = [], None
+    for i, flag in enumerate([*flags, False]):
+        if flag and start is None:
+            start = i
+        elif not flag and start is not None:
+            if (i - start) * step >= shortest:
+                out.append((start * step, i * step))
+            start = None
+    return out
+
+
+def listen(audio):
+    """Per half second: loudness in dB, and how much of the sound is crisp (3-8 kHz against 200-3000 Hz)."""
+    step = RATE // 2
+    count = len(audio) // step
+    if not count:
+        return np.array([]), np.array([])
+    blocks = audio[:count * step].reshape(count, step)
+    level = 20 * np.log10(np.sqrt((blocks ** 2).mean(axis=1)) + 1e-9)
+    power = np.abs(np.fft.rfft(blocks * np.hanning(step), axis=1)) ** 2
+    freq = np.fft.rfftfreq(step, 1 / RATE)
+    high = power[:, (freq >= 3000)].sum(axis=1)
+    mid = power[:, (freq >= 200) & (freq < 3000)].sum(axis=1)
+    return level, 10 * np.log10((high + 1e-12) / (mid + 1e-12))
+
+
+def loudness(path, trim):
+    text = run('ffmpeg', '-hide_banner', '-nostats', *trim, '-i', path, '-vn', '-af', 'ebur128=peak=true', '-f', 'null', '-')
+    summary = text[text.rfind('Summary:'):]
+    values = [re.search(p, summary) for p in (r'I:\s+(\S+) LUFS', r'LRA:\s+(\S+) LU', r'Peak:\s+(\S+) dBFS')]
+    return [float(v[1]) if v else float('nan') for v in values]
+
+
+def transcribe(audio, model, language):
+    import mlx_whisper
+    with contextlib.redirect_stdout(io.StringIO()):
+        result = mlx_whisper.transcribe(audio, path_or_hf_repo=model, word_timestamps=True, language=language,
+                                        condition_on_previous_text=False)
+    return result['segments']
+
+
+def frames(path, start, length, count, out):
+    cells, font = [], ImageFont.load_default(15)
+    for n in range(count):
+        at = length * (n + 0.5) / count
+        data = run('ffmpeg', '-v', 'error', '-ss', f'{start + at:.2f}', '-i', path, '-frames:v', '1',
+                   '-vf', 'scale=360:360:force_original_aspect_ratio=decrease', '-f', 'image2pipe', '-c:v', 'png', '-', binary=True)
+        if data:
+            cells.append((start + at, Image.open(io.BytesIO(data)).convert('RGB')))
+    if not cells:
+        return None
+    wide, tall = max(i.width for _, i in cells), max(i.height for _, i in cells)
+    columns = min(len(cells), max(1, 1480 // (wide + 8)))
+    rows = -(-len(cells) // columns)
+    sheet = Image.new('RGB', (columns * (wide + 8) + 8, rows * (tall + 28) + 8), '#404040')
+    draw = ImageDraw.Draw(sheet)
+    for n, (at, image) in enumerate(cells):
+        x, y = 8 + n % columns * (wide + 8), 6 + n // columns * (tall + 28)
+        draw.text((x, y), clock(at), fill='white', font=font)
+        sheet.paste(image, (x, y + 20))
+    file = os.path.join(out, 'frames.png')
+    sheet.save(file)
+    return file
+
+
+def listing(title, items, most=12):
+    if items:
+        print(f'{title} ({len(items)}):')
+        print('\n'.join(f'  {x}' for x in items[:most]))
+        if len(items) > most:
+            print(f'  ... {len(items) - most} more')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('source', help='file or address')
+    ap.add_argument('--from', dest='start', type=seconds, default=0.0, metavar='M:SS')
+    ap.add_argument('--to', dest='end', type=seconds, metavar='M:SS')
+    ap.add_argument('--frames', type=int, default=12, help='pictures to take, evenly spread (default 12, 0 for none)')
+    ap.add_argument('--no-transcript', action='store_true')
+    ap.add_argument('--language', help='such as en or hi (default: detected)')
+    ap.add_argument('--model', default='mlx-community/whisper-large-v3-turbo')
+    args = ap.parse_args()
+
+    out = tempfile.mkdtemp(prefix='media-check-')
+    path = args.source
+    if re.match(r'https?://', path):
+        path = download(path, out)
+    elif not os.path.isfile(path):
+        sys.exit(f'media-check: no such file: {path}')
+    path = os.path.abspath(path)  # so a name that starts with "-" is not read as an option
+
+    probe = run('ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height,avg_frame_rate:stream_disposition=attached_pic:format=duration',
+                '-of', 'json', path)
+    info = json.loads(probe[:probe.rindex('}') + 1])
+    video = next((s for s in info['streams'] if s['codec_type'] == 'video' and not s.get('disposition', {}).get('attached_pic')), None)
+    has_audio = any(s['codec_type'] == 'audio' for s in info['streams'])
+    total = float(info.get('format', {}).get('duration') or 0)
+    end = min(args.end or total, total)
+    length = end - args.start
+    if length <= 0:
+        sys.exit(f'media-check: nothing to check; the file is {clock(total)} long')
+    trim = ['-ss', str(args.start), '-t', str(length)]
+    at = lambda t: clock(args.start + t)
+
+    if video:
+        top, bottom = map(int, video['avg_frame_rate'].split('/'))
+        picture = f'{video["width"]}x{video["height"]} {video["codec_name"]} {top / bottom if bottom else 0:.3g} fps'
+    print(f'file: {clock(total)} long, {picture if video else "no video"}, {"" if has_audio else "NO "}audio'
+          + (f'; checked {clock(args.start)} to {clock(end)}' if length < total - 0.1 else ''))
+
+    if has_audio:
+        whole, spread, peak = loudness(path, trim)
+        notes = [n for n, bad in (('quiet; online video is usually near -14', whole < -20), ('very loud', whole > -10),
+                                  ('may clip', peak > -0.3), ('volume varies a lot', spread > 12)) if bad]
+        print(f'loudness: {whole:.1f} LUFS, range {spread:.1f} LU, peak {peak:.1f} dBTP' + (f' ({"; ".join(notes)})' if notes else ''))
+        raw = run('ffmpeg', '-v', 'error', *trim, '-i', path, '-vn', '-ac', '1', '-ar', str(RATE), '-f', 'f32le', '-', binary=True)
+        audio = np.frombuffer(raw, dtype=np.float32)
+        level, crisp = listen(audio)
+
+        # Judge only the parts with someone talking (or, without a transcript, the parts with sound).
+        active = level > (np.percentile(level, 90) - 25 if len(level) else 0)
+        segments = []
+        if not args.no_transcript:
+            segments = transcribe(audio, args.model, args.language)
+            words = [w for s in segments for w in s.get('words', [])]
+            talking = np.zeros(len(level), bool)
+            for w in words:
+                talking[int(w['start'] * 2):int(w['end'] * 2) + 1] = True
+            active &= talking
+        if active.any():
+            usual_level, usual_crisp = np.median(level[active]), np.median(crisp[active])
+            # Smooth over 2.5 s, because single sounds such as "oo" are never crisp.
+            kernel = np.ones(5)
+            weight = np.convolve(active, kernel, 'same')
+            smooth = lambda v: np.convolve(np.where(active, v, 0), kernel, 'same') / np.maximum(weight, 1)
+            enough = active & (weight >= 3)
+            muffled = spans(enough & (smooth(crisp) < usual_crisp - 7), 0.5, 1.5)
+            quiet = spans(enough & (smooth(level) < usual_level - 7), 0.5, 1.5)
+            if usual_crisp < -28:
+                print(f'sound: the whole recording is muffled (little above 3 kHz: {usual_crisp:.0f} dB)')
+            listing('muffled parts, compared with the rest', [f'{at(a)} to {at(b)}' for a, b in muffled])
+            listing('quiet parts, compared with the rest', [f'{at(a)} to {at(b)}' for a, b in quiet])
+        silent = spans(level < -55, 0.5, 2)
+        listing('silent stretches', [f'{at(a)} to {at(b)}' for a, b in silent])
+
+        if not args.no_transcript:
+            if not words:
+                print('speech: none found')
+            else:
+                pauses = [(a['end'], b['start'] - a['end'], a['word'].strip(), b['word'].strip()) for a, b in zip(words, words[1:])
+                          if b['start'] - a['end'] >= LONG_PAUSE]
+                talk = words[-1]['end'] - words[0]['start'] - sum(p[1] for p in pauses)
+                print(f'speech: {len(words)} words, {len(words) / max(talk, 1) * 60:.0f} words per minute without the long pauses')
+                listing(f'pauses over {LONG_PAUSE}s', [f'{at(t)} {gap:.1f}s between "{a}" and "{b}"' for t, gap, a, b in pauses])
+                # Judge about 20 words at a time; single sentences swing too much to mean anything.
+                pace = []
+                for i in range(0, len(words) - 14, 20):
+                    group = words[i:i + 20]
+                    gaps = sum(max(0, b['start'] - a['end'] - LONG_PAUSE) for a, b in zip(group, group[1:]))
+                    speed = len(group) / max(group[-1]['end'] - group[0]['start'] - gaps, 0.1) * 60
+                    if not SLOW <= speed <= FAST:
+                        said = ''.join(w['word'] for w in group).strip()[:70]
+                        pace.append(f'{at(group[0]["start"])} {"fast" if speed > FAST else "slow"}, {speed:.0f} wpm: {said}')
+                listing('pace', pace)
+                unsure = [f'{at(w["start"])} "{w["word"].strip()}"' for w in words if w.get('probability', 1) < 0.35]
+                listing('words the transcriber was unsure of (possibly unclear)', unsure)
+
+                text = '\n'.join(f'[{at(s["start"])}] {s["text"].strip()}' for s in segments)
+                with open(os.path.join(out, 'transcript.txt'), 'w') as f:
+                    f.write(text + '\n')
+                stamp = lambda t: '{:02}:{:02}:{:02},{:03}'.format(*(lambda ms: (ms // 3600000, ms // 60000 % 60, ms // 1000 % 60, ms % 1000))(round((args.start + t) * 1000)))
+                with open(os.path.join(out, 'transcript.srt'), 'w') as f:
+                    f.write('\n'.join(f'{n}\n{stamp(s["start"])} --> {stamp(s["end"])}\n{s["text"].strip()}\n' for n, s in enumerate(segments, 1)))
+                print(f'transcript ({out}/transcript.txt and .srt):')
+                print(text if len(text) < 6000 else text[:6000] + '\n... the rest is in the file')
+
+    if video and args.frames > 0:
+        sheet = frames(path, args.start, length, args.frames, out)
+        print(f'frames: {sheet}' if sheet else 'frames: none could be read')
+
+
+if __name__ == '__main__':
+    main()

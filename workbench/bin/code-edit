@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Apply many exact text edits at once, then check the files that changed.
+
+Reads blocks from stdin (or a file given as the argument):
+
+  code-edit --check 'npm test' <<'EOF'
+  @@@ src/a.js
+  <<<<<<<
+  const speed = 4
+  =======
+  const speed = 6
+  >>>>>>>
+  <<<<<<< all
+  oldName
+  =======
+  newName
+  >>>>>>>
+  @@@ src/new-file.js
+  <<<<<<<
+  =======
+  export const x = 1
+  >>>>>>>
+  EOF
+
+The old text must appear exactly once, unless the block says "all". An empty old part creates a new file.
+If any block fails, nothing is written. Exit code: 0 good, 1 written but a check failed, 2 nothing written.
+"""
+import argparse
+import difflib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def parse(text):
+    edits, path, mode, old, new, everywhere, at = [], None, None, [], [], False, 0
+    for number, line in enumerate(text.split('\n'), 1):
+        if mode is None:
+            opener = re.fullmatch(r'<{7}( all)?\s*', line)
+            if line.startswith('@@@ '):
+                path = line[4:].strip()
+            elif opener:
+                if path is None:
+                    raise ValueError(f'input line {number}: a block needs a "@@@ path" line before it')
+                mode, old, new, everywhere, at = 'old', [], [], bool(opener[1]), number
+            elif line.strip():
+                raise ValueError(f'input line {number}: expected "@@@ path" or "<<<<<<<", got: {line[:80]}')
+        elif mode == 'old' and line.rstrip() == '=======':
+            mode = 'new'
+        elif mode == 'new' and line.rstrip() == '>>>>>>>':
+            edits.append((path, '\n'.join(old), '\n'.join(new), everywhere, at))
+            mode = None
+        else:
+            (old if mode == 'old' else new).append(line)
+    if mode:
+        raise ValueError(f'the block that starts on input line {at} is not closed')
+    if not edits:
+        raise ValueError('no edits given (see code-edit -h)')
+    return edits
+
+
+def explain_miss(text, old):
+    """Point at the closest real text, so the retry does not need another read."""
+    lines, wanted = text.split('\n'), old.split('\n')
+    squeeze = lambda s: ' '.join(s.split())
+    target = [squeeze(w) for w in wanted]
+    best, best_at = 0.0, 0
+    for i in range(max(1, len(lines) - len(wanted) + 1)):
+        window = [squeeze(x) for x in lines[i:i + len(wanted)]]
+        if window == target:
+            best, best_at = 1.0, i
+            break
+        # Cheap score first; the exact ratio is slow on long files.
+        matcher = difflib.SequenceMatcher(None, '\n'.join(window)[:600], '\n'.join(target)[:600], autojunk=False)
+        if matcher.real_quick_ratio() > best and matcher.quick_ratio() > best and matcher.ratio() > best:
+            best, best_at = matcher.ratio(), i
+    if best < 0.5:
+        return 'nothing similar in the file'
+    why = 'only the spacing differs' if best == 1.0 else 'closest text'
+    shown = '\n'.join(f'    {best_at + n + 1}| {x[:200]}' for n, x in enumerate(lines[best_at:best_at + min(len(wanted), 15)]))
+    return f'{why}:\n{shown}'
+
+
+def find_up(start, name):
+    folder = os.path.dirname(os.path.abspath(start))
+    while True:
+        if os.path.exists(os.path.join(folder, name)):
+            return folder
+        if folder == os.path.dirname(folder):
+            return None
+        folder = os.path.dirname(folder)
+
+
+def default_checks(paths):
+    """Quick syntax checks by file type. Returns (label, command, folder)."""
+    checks, projects = [], set()
+    for path in paths:
+        ext = os.path.splitext(path)[1].lower()
+        if ext in ('.js', '.mjs', '.cjs') and shutil.which('node'):
+            checks.append((f'syntax {path}', ['node', '--check', os.path.abspath(path)], None))
+        elif ext in ('.ts', '.tsx', '.mts'):
+            folder = find_up(path, 'tsconfig.json')
+            tsc = folder and os.path.join(folder, 'node_modules', '.bin', 'tsc')
+            if tsc and folder not in projects and os.path.exists(tsc):
+                projects.add(folder)
+                checks.append((f'types {os.path.relpath(folder)}', [tsc, '--noEmit', '--pretty', 'false'], folder))
+        elif ext == '.py':
+            code = 'import sys; p = sys.argv[1]; compile(open(p, encoding="utf-8").read(), p, "exec")'
+            checks.append((f'syntax {path}', [sys.executable, '-I', '-c', code, os.path.abspath(path)], None))
+        elif ext == '.json':
+            code = 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))'
+            checks.append((f'syntax {path}', [sys.executable, '-I', '-c', code, os.path.abspath(path)], None))
+        elif ext in ('.sh', '.bash'):
+            checks.append((f'syntax {path}', ['bash', '-n', os.path.abspath(path)], None))
+        elif ext in ('.lua', '.luau') and shutil.which('selene'):
+            folder = find_up(path, 'selene.toml')
+            config = os.path.join(folder, 'selene.toml') if folder else fallback_config(path)
+            command = ['selene', '--config', config, '--display-style', 'quiet', '--allow-warnings', '--no-summary', os.path.abspath(path)]
+            checks.append((f'lint {path}', command, folder))
+    return checks
+
+
+def fallback_config(path):
+    """A selene config for projects without one: Roblox rules for Luau files and Rojo projects."""
+    is_roblox = path.endswith('.luau') or find_up(path, 'default.project.json')
+    std = 'roblox' if is_roblox else 'lua51'
+    config = os.path.join(tempfile.gettempdir(), f'workbench-selene-{std}.toml')
+    with open(config, 'w') as f:
+        f.write(f'std = "{std}"\n')
+    return config
+
+
+def run_check(label, command, folder):
+    try:
+        done = subprocess.run(command, cwd=folder, shell=isinstance(command, str), text=True, timeout=600,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        code, output = done.returncode, done.stdout
+    except subprocess.TimeoutExpired:
+        code, output = 1, 'timed out after 10 minutes'
+    if code == 0:
+        return True
+    lines = [x[:300] for x in output.strip().split('\n') if ': warning[' not in x]
+    if len(lines) > 50:
+        lines = lines[:25] + [f'... {len(lines) - 50} lines cut ...'] + lines[-25:]
+    print(f'FAILED {label} (exit {code})\n' + '\n'.join(lines))
+    return False
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('source', nargs='?', help='file with the edit blocks (default: stdin)')
+    ap.add_argument('--check', action='append', default=[], metavar='CMD', help='also run this after the edits (repeatable)')
+    ap.add_argument('--no-syntax', action='store_true', help='skip the built-in syntax checks')
+    ap.add_argument('--dry-run', action='store_true', help='test the edits without writing')
+    args = ap.parse_args()
+
+    try:
+        edits = parse(open(args.source, encoding='utf-8').read() if args.source else sys.stdin.read())
+    except (ValueError, OSError) as error:
+        print(f'code-edit: {error}. Nothing was written.')
+        sys.exit(2)
+
+    before, after, counts, problems = {}, {}, {}, []
+    for path, old, new, everywhere, at in edits:
+        where = f'{path} (block at input line {at})'
+        real = os.path.realpath(path)  # one entry per file, however its path is spelled
+        if real not in after:
+            if os.path.exists(real):
+                try:
+                    with open(real, encoding='utf-8', newline='') as f:
+                        before[real] = after[real] = f.read()
+                except (OSError, UnicodeDecodeError) as error:
+                    problems.append(f'{where}: cannot read it: {error}')
+                    continue
+            elif old:
+                problems.append(f'{where}: no such file')
+                continue
+        text = after.get(real)
+        if not old:
+            if text is not None:
+                problems.append(f'{where}: the file already exists, so the old part cannot be empty')
+                continue
+            after[real] = new + '\n' if new else ''
+            counts[real] = (path, 1)
+            continue
+        if '\r\n' in text:
+            old, new = old.replace('\n', '\r\n'), new.replace('\n', '\r\n')
+        found = text.count(old)
+        if found == 0:
+            problems.append(f'{where}: old text not found; {explain_miss(text, old)}')
+            continue
+        if found > 1 and not everywhere:
+            spots, i = [], text.find(old)
+            while i >= 0 and len(spots) < 10:
+                spots.append(str(text.count('\n', 0, i) + 1))
+                i = text.find(old, i + 1)
+            problems.append(f'{where}: old text appears {found} times (lines {", ".join(spots)}); add surrounding lines or use "<<<<<<< all"')
+            continue
+        if new:
+            after[real] = text.replace(old, new)
+        else:  # deleting whole lines should not leave an empty one behind
+            after[real] = re.sub(rf'(?m)^{re.escape(old)}\r?\n|{re.escape(old)}', '', text)
+        counts[real] = (path, counts.get(real, (path, 0))[1] + 1)
+
+    if problems:
+        print(f'{len(problems)} of {len(edits)} edits failed. Nothing was written.')
+        print('\n'.join(problems))
+        sys.exit(2)
+
+    for real, (path, count) in counts.items():
+        if not args.dry_run:
+            os.makedirs(os.path.dirname(real), exist_ok=True)
+            with open(real, 'w', encoding='utf-8', newline='') as f:
+                f.write(after[real])
+        a, b = before.get(real, '').split('\n'), after[real].split('\n')
+        ops = [o for o in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if o[0] != 'equal']
+        added, removed = sum(o[4] - o[3] for o in ops), sum(o[2] - o[1] for o in ops)
+        spots = ', '.join(str(o[3] + 1) for o in ops[:8]) + (', ...' if len(ops) > 8 else '')
+        kind = f'{count} edit(s), +{added} -{removed}, at line {spots}' if real in before else f'new file, {len(b) - 1} lines'
+        print(f'{path}: {kind}')
+    if args.dry_run:
+        print('Dry run: nothing was written.')
+        return
+
+    checks = [] if args.no_syntax else default_checks([path for path, _ in counts.values()])
+    checks += [(command, command, None) for command in args.check]
+    failed = [label for label, command, folder in checks if not run_check(label, command, folder)]
+    if failed:
+        print(f'The edits were kept. {len(failed)} of {len(checks)} checks failed.')
+        sys.exit(1)
+    print(f'{len(checks)} check(s) passed.' if checks else 'No check covers these file types.')
+
+
+if __name__ == '__main__':
+    main()

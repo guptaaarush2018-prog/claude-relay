@@ -1,0 +1,337 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pillow"]
+# ///
+"""Look at a running web project in one step: start it, load it, take pictures, report errors, stop it.
+
+  web-check .                                   index.html at 1280 wide
+  web-check . compare.html plan.html --size 1280,393
+  web-check . --wait '#ready' --do 'document.querySelector("#start").click()'
+  web-check http://localhost:5173               a server that is already running
+  web-check . --cmd 'npm start'                 start it some other way (PORT is set for it)
+
+Prints problems found on each page and the path of one contact sheet with every picture.
+Uses the Nimbus browser's agent window. Exit code: 0 clean, 1 page errors, 2 could not run.
+"""
+import argparse
+import collections
+import fcntl
+import functools
+import http.server
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from PIL import Image, ImageDraw, ImageFont
+
+# An expression, not a body with `return`: Nimbus logs a stray "Script error" on the page for those.
+PAGE_REPORT = '''(() => {
+  const files = performance.getEntriesByType("resource").filter(r => /^(img|script|link|css|audio|video)$/.test(r.initiatorType));
+  const images = [...document.images].filter(i => i.complete && !i.naturalWidth && i.currentSrc).map(i => i.currentSrc);
+  const wide = document.documentElement.scrollWidth - innerWidth;
+  return JSON.stringify({ title: document.title, images, wide: wide > 1 ? wide : 0,
+    files: files.map(r => r.name).filter(u => u.startsWith(location.origin + "/")),
+    empty: !document.body || (!document.body.innerText.trim() && !document.querySelector("canvas,img,svg,video")) });
+})()'''
+
+
+class Stop(Exception):
+    pass
+
+
+def nimbus(route, *args, **params):
+    if 'tab' in params and not str(params['tab']).isdigit():
+        raise Stop('lost track of the browser tab')  # a blank id would act on someone else's tab
+    command = ['nimbus', route, *args, *(f'{k}={v}' for k, v in params.items()), '--json']
+    done = subprocess.run(command, capture_output=True, text=True, timeout=90)
+    out = done.stdout.strip()
+    try:
+        reply = json.loads(out)
+    except ValueError:
+        raise Stop(f'nimbus {route} failed: {(done.stderr.strip() or out)[:300]}')
+    if isinstance(reply, dict) and reply.get('error'):
+        raise Stop(f'nimbus {route} failed: {reply["error"]}')
+    return reply
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    failed = []  # requests this server could not answer
+
+    def log_message(self, *args):
+        pass
+
+    def send_error(self, code, *args, **kwargs):
+        if self.path != '/favicon.ico':
+            self.failed.append(f'{code} {self.path}')
+        super().send_error(code, *args, **kwargs)
+
+    def end_headers(self):
+        self.send_header('Cache-Control', 'no-store')
+        super().end_headers()
+
+
+def serve_static(folder):
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(QuietHandler, directory=folder))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f'http://127.0.0.1:{server.server_port}/', server.shutdown
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def answers(url):
+    try:
+        urllib.request.urlopen(url, timeout=2).close()
+    except urllib.error.HTTPError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def listening_ports(group):
+    """Ports opened by our own server, for servers that ignore PORT and print nothing."""
+    done = subprocess.run(['lsof', '-a', '-g', str(group), '-iTCP', '-sTCP:LISTEN', '-P', '-n', '-Fn'], capture_output=True, text=True)
+    return sorted({int(p) for p in re.findall(r'^n.*:(\d+)$', done.stdout, re.M)})
+
+
+def serve_command(command, folder, timeout):
+    """Run the project's own server and wait until the address it prints (or the port it opens) answers."""
+    port = free_port()
+    log = tempfile.NamedTemporaryFile('w+', suffix='.log', delete=False)
+    proc = subprocess.Popen(command.replace('{port}', str(port)), shell=True, cwd=folder, stdout=log, stderr=log,
+                            stdin=subprocess.DEVNULL, start_new_session=True, env={**os.environ, 'PORT': str(port), 'BROWSER': 'none'})
+
+    def stop():
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(5)
+        except ProcessLookupError:
+            pass
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+
+    def output():
+        with open(log.name, errors='replace') as f:
+            return re.sub(r'\x1b\[[0-9;]*m', '', f.read())
+
+    try:
+        end = time.time() + timeout
+        while time.time() < end:
+            if proc.poll() is not None:
+                raise Stop(f'"{command}" exited with code {proc.returncode}:\n{output()[-1500:]}')
+            printed = re.search(r'https?://(?:localhost|127\.0\.0\.1|\[::1\]):\d+/?', output())
+            for url in ([printed[0]] if printed else []) + [f'http://localhost:{p}/' for p in listening_ports(proc.pid)]:
+                if answers(url):
+                    return url.rstrip('/') + '/', stop
+            time.sleep(0.2)
+        raise Stop(f'"{command}" did not answer within {timeout}s:\n{output()[-1500:]}')
+    except BaseException:
+        stop()
+        raise
+
+
+def start(target, command, timeout):
+    """Returns (base address, first page, stop function)."""
+    if re.match(r'https?://', target):
+        if not answers(target):
+            raise Stop(f'{target} does not answer')
+        return target, None, lambda: None
+    if not os.path.exists(target):
+        raise Stop(f'no such file or folder: {target}')
+    folder, page = (target, None) if os.path.isdir(target) else os.path.split(os.path.abspath(target))
+    scripts = {}
+    if os.path.exists(os.path.join(folder, 'package.json')):
+        with open(os.path.join(folder, 'package.json')) as f:
+            scripts = json.load(f).get('scripts', {})
+    has_index = os.path.exists(os.path.join(folder, 'index.html'))
+    if not command and page is None:
+        # Bundled projects need their dev server; a plain folder of pages does not.
+        if re.search(r'\b(vite|next|astro|nuxt|webpack|parcel|react-scripts)\b', scripts.get('dev', '')):
+            command = 'npm run dev'
+        elif not has_index:
+            command = next((f'npm run {s}' for s in ('dev', 'start') if s in scripts), None)
+            if not command:
+                raise Stop(f'{folder} has no index.html and no dev or start script; name a page or use --cmd')
+    if command:
+        base, stop = serve_command(command, folder, timeout)
+    else:
+        base, stop = serve_static(folder)
+    return base, page, stop
+
+
+def failed_files(urls):
+    """Ask again for the page's own files, because WebKit does not tell a page which ones failed."""
+    failed = []
+    for url in sorted(set(urls))[:80]:
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, method='HEAD'), timeout=3).close()
+        except urllib.error.HTTPError as error:
+            if error.code in (404, 410) or error.code >= 500 and error.code != 501:
+                failed.append(f'{error.code} {urllib.parse.urlsplit(url).path}')
+        except OSError:
+            pass
+    return failed
+
+
+def join(base, page):
+    if not page:
+        return base
+    if re.match(r'https?://', page):
+        return page
+    return base.split('?')[0].split('#')[0].rstrip('/') + '/' + page.lstrip('/')
+
+
+def console_problems(tab):
+    lines = nimbus('console', tab=tab, last=300).get('lines', '')
+    found = collections.Counter()
+    for entry in re.split(r'\n(?=\[(?:log|info|warn|error|debug)\] )', lines):
+        if entry.startswith(('[error]', '[warn]')):
+            found[' '.join(entry.split())[:400]] += 1
+    return found
+
+
+def contact_sheet(shots, path):
+    font = ImageFont.load_default(16)
+    cells = []
+    for label, file in shots:
+        image = Image.open(file).convert('RGB')
+        image.thumbnail((1000, 640) if len(shots) == 1 else (760, 560))
+        cells.append((label, image))
+    rows, row, width = [], [], 0
+    for cell in cells:
+        if row and width + cell[1].width + 12 > 1560:
+            rows.append(row)
+            row, width = [], 0
+        row.append(cell)
+        width += cell[1].width + 12
+    rows.append(row)
+    heights = [max(i.height for _, i in r) + 36 for r in rows]
+    sheet = Image.new('RGB', (max(sum(max(i.width, 120) + 12 for _, i in r) for r in rows) + 12, sum(heights) + 8), '#808080')
+    draw, y = ImageDraw.Draw(sheet), 6
+    for r, height in zip(rows, heights):
+        x = 12
+        for label, image in r:
+            draw.text((x, y), label[:max(12, image.width // 9)], fill='white', font=font)
+            sheet.paste(image, (x, y + 24))
+            x += max(image.width, 120) + 12
+        y += height
+    sheet.save(path)
+
+
+def look_at(url, size, args, out, shots):
+    """Load one page at one width, run the steps, and return the problems found."""
+    name = re.sub(r'https?://[^/]+/?', '/', url)
+    problems = collections.Counter()
+    QuietHandler.failed.clear()
+    # The width has to be set before the page loads, so start on an empty tab.
+    tab = nimbus('open', 'about:blank')['tab']
+    try:
+        nimbus('device', tab=tab, width=size, mobile='true' if size < 600 else 'false')
+        nimbus('navigate', url, tab=tab)
+        if args.wait and args.wait.isdigit():
+            time.sleep(int(args.wait) / 1000)
+        elif args.wait:
+            try:
+                nimbus('wait', tab=tab, selector=args.wait, timeout=args.timeout)
+            except Stop as error:
+                problems[f'--wait {args.wait}: {error}'] += 1
+        time.sleep(args.settle / 1000)
+
+        def shoot(label):
+            nimbus('activate', tab=tab)  # only the front tab can be photographed
+            file = os.path.join(out, f'{len(shots) + 1:02}.png')
+            nimbus('screenshot', file, tab=tab, width=size)
+            shots.append((f'{len(shots) + 1}. {label}', file))
+
+        shoot(f'{name} @{size}')
+        for n, step in enumerate(args.steps, 1):
+            try:
+                nimbus('eval', tab=tab, js=f'(async () => {{ {step}\n}})()')
+            except Stop as error:
+                problems[f'--do step {n}: {error}'] += 1
+            time.sleep(args.settle / 1000)
+            shoot(f'{name} @{size} after step {n}')
+
+        reply = nimbus('eval', tab=tab, js=PAGE_REPORT)
+        page = json.loads(reply['result'] if isinstance(reply, dict) else reply)
+        problems.update(console_problems(tab))
+        failed = set(QuietHandler.failed) | set(failed_files(page['files']))
+        problems.update(f'[request] {x}' for x in sorted(failed))
+        problems.update(f'[broken image] {x}' for x in page['images'] if not any(x.endswith(f.split(' ', 1)[1]) for f in failed))
+        if page['wide']:
+            problems[f'[layout] page is {page["wide"]}px wider than the screen'] += 1
+        if page['empty']:
+            problems['[layout] page looks empty'] += 1
+        print(f'{name} @{size} "{page["title"]}": {len(problems) or "no"} problem(s)')
+    finally:
+        nimbus('close', tab=tab)
+    for text, count in problems.most_common(12):
+        print(f'  {text}' + (f'  (x{count})' if count > 1 else ''))
+    if len(problems) > 12:
+        print(f'  ... {len(problems) - 12} more')
+    return any(not text.startswith('[warn]') for text in problems)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('target', help='project folder, HTML file, or address')
+    ap.add_argument('pages', nargs='*', help='pages under it, such as about.html or "?level=3"')
+    ap.add_argument('--size', default='1280', help='widths, separated by commas; under 600 acts as a phone (default 1280)')
+    ap.add_argument('--wait', metavar='CSS|MS', help='wait for this element, or this many milliseconds, before the first picture')
+    ap.add_argument('--do', dest='steps', action='append', default=[], metavar='JS', help='run this, then take another picture (repeatable)')
+    ap.add_argument('--settle', type=int, default=700, metavar='MS', help='pause before each picture (default 700)')
+    ap.add_argument('--cmd', help='command that starts the server; {port} is replaced with a free port')
+    ap.add_argument('--timeout', type=int, default=40, help='seconds to wait for the server or --wait (default 40)')
+    args = ap.parse_args()
+
+    try:
+        sizes = [int(s) for s in args.size.split(',')]
+    except ValueError:
+        ap.error('--size needs numbers, such as 1280,393')
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so the server is stopped too
+
+    out = tempfile.mkdtemp(prefix='web-check-')
+    shots, has_errors, stop = [], False, lambda: None
+    with open(os.path.join(tempfile.gettempdir(), 'web-check.lock'), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # two runs would fight over the front tab
+        front = None
+        try:
+            front = next((t['tab'] for t in nimbus('tabs') if t.get('window') == 'agent' and t.get('current')), None)
+            base, page, stop = start(args.target, args.cmd, args.timeout)
+            for item in args.pages or [page]:
+                for size in sizes:
+                    has_errors |= look_at(join(base, item), size, args, out, shots)
+        except (Stop, subprocess.TimeoutExpired, FileNotFoundError) as error:
+            print(f'web-check: {error}')
+            has_errors = None
+        finally:
+            stop()
+            if front is not None:
+                try:
+                    nimbus('activate', tab=front)
+                except Stop:
+                    pass  # it was closed meanwhile
+    if shots:
+        sheet = os.path.join(out, 'sheet.png')
+        contact_sheet(shots, sheet)
+        print(f'sheet: {sheet}' + (f'  (full size: {out}/01.png ...)' if len(shots) > 1 else f'  (full size: {shots[0][1]})'))
+    sys.exit(2 if has_errors is None else int(has_errors))
+
+
+if __name__ == '__main__':
+    main()

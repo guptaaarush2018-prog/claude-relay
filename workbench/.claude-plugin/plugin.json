@@ -1,0 +1,6 @@
+{
+  "name": "workbench",
+  "version": "0.1.0",
+  "author": { "name": "guptaaarush2018-prog" },
+  "description": "Commands that do a multi-step job in one step: code lookup, batch edits, page checks and video checks"
+}

@@ -1,0 +1,5 @@
+workbench: these commands are on the Bash PATH. Each replaces several steps, so prefer them (-h shows usage).
+- code-find NAME... [--in PATH]: full definition of each function/class plus every use. Use before grep + sed.
+- code-edit <<'EOF' ... EOF: many exact edits across files in one all-or-nothing step, then syntax checks. Block format: "@@@ path", "<<<<<<<", old, "=======", new, ">>>>>>>".
+- web-check DIR|URL [PAGE...] [--size 1280,393] [--do JS]: serves the project, returns one contact sheet plus console errors, then stops the server.
+- media-check FILE|URL: transcript, pace, pauses, loudness, muffled parts and key frames of a video or audio file.

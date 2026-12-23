@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Show the full definition of one or more names, and every place they are used.
+
+  code-find drawCoat                     definition and uses, in this project
+  code-find drawCoat Wolf.update         several names at once; Wolf.update means update inside Wolf
+  code-find drawCoat --in src --uses     only the uses, only under src
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+CODE = {'.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.py', '.swift', '.lua', '.luau', '.html', '.css',
+        '.vue', '.svelte', '.sh', '.zsh', '.go', '.rs', '.java', '.kt', '.c', '.h', '.cpp', '.m', '.mm', '.metal', '.glsl'}
+SKIP = {'node_modules', 'dist', 'build', 'vendor', '__pycache__', '.git', '.venv', 'venv', 'DerivedData'}
+MAX_SIZE = 3_000_000
+MAX_USES_PER_FILE = 12
+
+KEYWORDS = (r'(?:function\*?|class|interface|type|enum|const|let|var|def|func|fn|struct|protocol|actor|extension|'
+            r'local|namespace|trait|impl)')
+
+
+def definition_pattern(name):
+    n = re.escape(name)
+    return re.compile('|'.join([
+        rf'(?<![\w$.]){KEYWORDS}\s+(?:[\w$]+[.:])*{n}(?![\w$])',
+        # method: name(...) {     but not a call, an if or a while
+        rf'^\s*(?:(?:export|default|async|static|get|set|public|private|protected|override|readonly)\s+|[*#])*{n}\s*(?:<[^>]*>)?\([^;]*\)\s*(?::[^=;]+)?\{{',
+        rf'(?<![\w$]){n}\s*[:=]\s*(?:async\s*)?(?:function\b|\([^()]*\)\s*(?::[^=]+)?=>|[\w$]+\s*=>)',
+        rf'^{n}\s*(?::[^=]+)?=(?!=)',  # Python module-level value
+        rf'^\s*{n}\s*\(\)\s*\{{',  # shell function
+    ]))
+
+
+def list_files(roots):
+    for root in roots:
+        if os.path.isfile(root):
+            yield root
+            continue
+        git = subprocess.run(['git', '-C', root, 'ls-files', '-coz', '--exclude-standard'], capture_output=True, text=True)
+        if git.returncode == 0:
+            names = [n for n in git.stdout.split('\0') if n]
+        else:
+            names = []
+            for base, dirs, files in os.walk(root):
+                dirs[:] = [d for d in dirs if d not in SKIP and not d.startswith('.')]
+                names += [os.path.relpath(os.path.join(base, f), root) for f in files]
+        for name in sorted(set(names)):
+            parts = name.split('/')
+            if os.path.splitext(name)[1].lower() in CODE and not SKIP & set(parts[:-1]) and '.min.' not in parts[-1]:
+                yield os.path.normpath(os.path.join(root, name))
+
+
+def indent(line):
+    return len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+
+
+def block_end(lines, start):
+    """Last line of the block that starts at `start`, judged by indentation, so it works for any formatted language."""
+    depth = indent(lines[start])
+    end = start
+    for i in range(start + 1, len(lines)):
+        text = lines[i].strip()
+        if not text:
+            continue
+        if indent(lines[i]) > depth:
+            end = i
+        elif indent(lines[i]) == depth and re.match(r'[)\]}]|end\b|\{$', text):
+            end = i
+            if not re.search(r'(?:[{(\[:]|=>|\bthen|\bdo)$', text):
+                break
+        else:
+            break
+    return end
+
+
+def belongs_to(owner, lines, i):
+    """True if line i defines a member of `owner`, by its own text (Owner.name) or the block around it."""
+    pattern = rf'(?<![\w$]){re.escape(owner)}(?![\w$])'
+    depth = indent(lines[i])
+    if re.search(pattern, lines[i]):
+        return True
+    for j in range(i - 1, -1, -1):
+        if lines[j].strip() and indent(lines[j]) < depth:
+            depth = indent(lines[j])
+            if re.search(pattern, lines[j]):
+                return True
+            if depth == 0:
+                break
+    return False
+
+
+def comment_start(lines, start):
+    i = start
+    while i > 0 and start - i < 8 and re.match(r'\s*(?://|/?\*|--|#(?!include|define)|@\w)', lines[i - 1]):
+        i -= 1
+    return i
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('names', nargs='+')
+    ap.add_argument('--in', dest='roots', action='append', metavar='PATH', help='file or folder to search (repeatable; default: here)')
+    ap.add_argument('--uses', action='store_true', help='leave out the definition bodies')
+    ap.add_argument('--lines', type=int, default=120, help='most lines to show per definition (default 120)')
+    ap.add_argument('--defs', type=int, default=5, help='most definitions to show per name (default 5)')
+    ap.add_argument('--max', type=int, default=60, help='most uses to list per name (default 60)')
+    args = ap.parse_args()
+
+    missing = [r for r in args.roots or [] if not os.path.exists(r)]
+    if missing:
+        sys.exit(f'code-find: no such path: {", ".join(missing)}')
+
+    targets = []
+    for name in args.names:
+        short = re.split(r'[.:]', name)[-1]
+        targets.append((name, re.compile(rf'(?<![\w$]){re.escape(short)}(?![\w$])'), definition_pattern(short), [], []))
+
+    searched = 0
+    for path in list_files(args.roots or ['.']):
+        try:
+            if os.path.getsize(path) > MAX_SIZE:
+                continue
+            with open(path, encoding='utf-8', errors='replace') as f:
+                text = f.read()
+        except OSError:
+            continue
+        searched += 1
+        lines = None
+        for _, word, definition, defs, uses in targets:
+            if not word.search(text):
+                continue
+            lines = lines or text.split('\n')
+            for i, line in enumerate(lines):
+                if len(line) < 2000 and word.search(line):
+                    (defs if definition.search(line) else uses).append((path, i, lines))
+
+    found_all = True
+    for name, _, _, defs, uses in targets:
+        print(f'=== {name}: {len(defs)} definition(s), {len(uses)} use(s)')
+        if not defs and not uses:
+            found_all = False
+            print(f'not found in {searched} files')
+            continue
+        parts = re.split(r'[.:]+', name)
+        if len(parts) > 1:
+            owned = [d for d in defs if belongs_to(parts[-2], d[2], d[1])]
+            if owned and len(owned) < len(defs):
+                print(f'(showing the {len(owned)} in {parts[-2]}; uses are of any {parts[-1]})')
+                defs = owned
+        # Outermost first: a top-level function matters more than a local variable of the same name.
+        defs.sort(key=lambda d: indent(d[2][d[1]]))
+        for n, (path, i, lines) in enumerate(defs):
+            if args.uses or n >= args.defs:
+                print(f'{path}:{i + 1}: {lines[i].strip()[:160]}')
+                continue
+            first, last = comment_start(lines, i), block_end(lines, i)
+            shown = min(last, first + args.lines - 1)
+            print(f'--- {path}:{first + 1}-{last + 1}')
+            print('\n'.join(line[:400] for line in lines[first:shown + 1]))
+            if shown < last:
+                print(f'... {last - shown} more lines (--lines {last - first + 1})')
+        if uses:
+            print('--- uses')
+        printed, by_file = 0, {}
+        for path, i, lines in uses:
+            by_file.setdefault(path, []).append((i, lines[i].strip()[:160]))
+        for path, hits in by_file.items():
+            if printed >= args.max:
+                print(f'... {len(uses) - printed} more uses not listed (--max)')
+                break
+            print(path)
+            for i, line in hits[:MAX_USES_PER_FILE]:
+                print(f'  {i + 1}: {line}')
+            if len(hits) > MAX_USES_PER_FILE:
+                print(f'  ... {len(hits) - MAX_USES_PER_FILE} more in this file')
+            printed += len(hits)
+    sys.exit(0 if found_all else 1)
+
+
+if __name__ == '__main__':
+    main()
