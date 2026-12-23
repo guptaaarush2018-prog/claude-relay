@@ -2,15 +2,17 @@
 
 Claude Code re-reads the whole conversation on every step. That's fine for the first twenty minutes, but by the afternoon each small edit is dragging 200k tokens of old context behind it.
 
-I kept running into my usage limit because of this, so I wrote relay. It's a Claude Code plugin that does two things:
+I kept running into my usage limit because of this, so I wrote relay. It's a Claude Code plugin that does three things:
 
 **It hands off before the context gets heavy.** Around 100k tokens, Claude is told to find a good stopping point and write itself a short note: the goal, what's done, which files matter and what comes next. When the turn ends, relay swaps the conversation for that note and carries on in the same tab. You don't have to press anything.
 
 **It picks the model for you.** Haiku reads your first prompt and sends clear, low-risk work to Sonnet. Everything else stays on Opus, including anything it isn't sure about. If a Sonnet session turns out harder than it looked, it moves itself up.
 
+**It warns you when something else is using your limit.** The 5-hour limit covers your whole account, but the logs only cover this computer. When 10 or more points of the limit have no local work behind them, relay tells you, so you can look for a session on another device or in the cloud.
+
 ## Setup
 
-You need Claude Code with support for plugin hook modules. I built and tested this on 2.1.133, mostly in the VS Code extension on a Mac.
+You need Claude Code with support for plugin hook modules. I use it in the VS Code extension on a Mac, on version 2.1.353. On 2.1.133 the plugins don't load, so update first if `/relay` is an unknown command.
 
 Inside Claude Code, run:
 
@@ -26,7 +28,7 @@ Then type `/relay`. If it answers with a route and a context size, you're set. R
 
 | Command | What it does |
 |---|---|
-| `/relay` | Shows the current route and context size |
+| `/relay` | Shows the current route, context size and how much of the 5-hour limit this computer explains |
 | `/relay sonnet` or `/relay opus` | Sets the model for this session |
 | `/relay auto` | Decides again on your next prompt |
 | `/relay off` | Turns routing and reminders off for this session |
@@ -47,6 +49,53 @@ The swap itself doesn't cost a model call. It goes through `/compact`, but relay
 - Changed your mind about a handoff? Stop the turn before it ends and nothing gets swapped.
 - Claude can split an easy side job into its own tab. You have to press Enter to start that one, since VS Code links can only fill in the prompt. Outside VS Code you get a prompt to paste.
 - The model picker keeps saying Opus even while relay is using Sonnet. Trust `/relay`.
+- The leak alarm is an estimate. It needs Python 3, reads your local session logs and sends nothing anywhere. Deleted logs look like outside usage. It starts from what a Pro limit is worth, so on a bigger plan it can miss leaks until it has seen a busy window.
 - The limits and routing rules are constants at the top of [`relay/hooks/register.ts`](relay/hooks/register.ts). Edit them, then run `/reload-plugins`.
 
 To turn it off everywhere: `claude plugin disable relay@claude-tools`
+
+## Running while you are away
+
+When I'm away for a while I still want work on my projects to move, but a single long session would spend most of the limit re-reading itself. So `relay-orchestrate` runs short sessions in a loop instead. Each cycle starts a fresh planning session in `~/Developer/Orchestrator`, which reads `RULES.md`, `PROJECTS.md` and the reports from the last cycle, updates the project list and writes handoff notes for up to two tasks. The script checks the list, runs each task with `relay-run` on a different project and waits for them to finish. It pauses when the 5-hour limit reaches 90% or the weekly one reaches 97%, and picks up again after the reset.
+
+Start it from a terminal and leave it running:
+
+```
+nohup relay/bin/relay-orchestrate --until 2027-01-12 > ~/Developer/Orchestrator/orchestrate.out 2>&1 &
+```
+
+To stop it, run `touch ~/Developer/Orchestrator/STOP`. It stops before the next cycle and lets running workers finish, so delete the file before you start it again. Every worker gets a line in `~/Developer/Orchestrator/LOG.md` with its project, model, exit code, minutes and the path of its full log. Try `--dry-run` first: it plans one cycle and logs what it would run without starting any workers. See `--help` for the other options.
+
+# workbench
+
+A second plugin in this repo. It gives Claude four commands that each do a several-step job in one step, because every extra step re-reads the conversation. You can run them yourself too, from `workbench/bin`.
+
+| Command | What it does |
+|---|---|
+| `code-find NAME...` | Shows the full definition of a function or class, and everywhere it's used |
+| `code-edit` | Makes many exact edits across files at once, then checks syntax. If one edit doesn't match, nothing is written |
+| `web-check DIR` | Starts a web project, takes pictures of its pages, reports errors and stops the server |
+| `media-check FILE` | Reports a video's transcript, pace, pauses, loudness, muffled parts and key frames |
+
+Add `-h` to any of them for the options.
+
+Install it with `/plugin install workbench@claude-tools`. `code-find` and `code-edit` only need Python 3. `web-check` also needs `uv` and my Nimbus browser. `media-check` needs `uv`, `ffmpeg` and an Apple silicon Mac, and it downloads its speech model the first time.
+
+To run the tests: `python3 -m unittest discover workbench/tests`
+
+# plainspoken
+
+Claude's writing is usually correct, but it still reads like a model wrote it. I wanted to know why, so I compared its default writing with writing published before language models existed: essays by Joel Spolsky, Paul Graham, Rob Pike and Julia Evans, and commit messages and PR descriptions from ripgrep and Go.
+
+The obvious tells weren't the problem. Claude already avoided em dashes and words like "delve". The real gaps were rhythm, voice and structure. Its sentences were short and all about the same length, while the human writers let a sentence run to 30 or 40 words when the thought needed it. It almost never said "I", while they said it about 16 times per 1,000 words. And a third of its lines were bullets, with headers even in a short PR, while the human PRs and commits were plain paragraphs.
+
+plainspoken has two parts. The `plain-writing` skill holds the rules that came out of that comparison, with before-and-after examples, and Claude loads it before writing a README, PR, commit message, doc or email. The `prose-check` command flags what's left: stock phrases, inflated words, sentences of the same length, bullets and headers in short text, and lists of three.
+
+```
+prose-check README.md
+prose-check - < draft.txt
+```
+
+When I ran it on the human samples it mostly flagged dashes, which real writers do use. On Claude's defaults it flagged the structural habits above. After following the rules, Claude's rewrites came out clean and landed in the human range on most measures. The one that's still short is sentence variety: the spread of sentence lengths went from 6 to 13, against 16 to 18 for the human writers.
+
+Install it with `/plugin install plainspoken@claude-tools`. It needs Python 3. To run the tests: `python3 -m unittest discover plainspoken/tests`

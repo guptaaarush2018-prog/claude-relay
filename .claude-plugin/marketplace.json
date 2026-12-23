@@ -8,7 +8,17 @@
       "name": "relay",
       "source": "./relay",
       "description": "Picks the model per session and hands off before context gets expensive"
+    },
+    {
+      "name": "workbench",
+      "source": "./workbench",
+      "description": "Code lookup, batch edits, page checks and video checks, each in one step"
+    },
+    {
+      "name": "plainspoken",
+      "source": "./plainspoken",
+      "description": "A writing guide built from pre-2022 human writing, and a checker for machine-sounding prose"
     }
   ],
-  "description": "relay, a Claude Code plugin that keeps long sessions cheap"
+  "description": "relay, workbench and plainspoken, Claude Code plugins for cheaper sessions and plainer writing"
 }
