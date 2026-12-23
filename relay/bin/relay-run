@@ -1,0 +1,20 @@
+#!/bin/bash
+# Run a handoff in a background session, with nobody at the keyboard.
+# Usage: relay-run DIR MODEL NOTES [TITLE]
+# The session's output goes to NOTES with .log in place of .md; its tail is printed at the end.
+set -u
+if [ $# -lt 3 ]; then echo "Usage: relay-run DIR MODEL NOTES [TITLE]" >&2; exit 2; fi
+dir=$1 model=$2 notes=$3
+title=${4:-$(basename "$notes" .md)}
+case $model in opus|sonnet) ;; *) echo "relay-run: model must be opus or sonnet" >&2; exit 2 ;; esac
+[ -d "$dir" ] || { echo "relay-run: no folder $dir" >&2; exit 2; }
+[ -f "$notes" ] || { echo "relay-run: no notes file $notes" >&2; exit 2; }
+log=${notes%.md}.log
+cd "$dir" || exit 2
+prompt="[relay:$model] $title. Read $notes and carry out its next steps. Open only the files it names unless you need more. Nobody is at the keyboard: do not ask questions; decide and note the decision. Never push, publish, send, delete work or spend money. End with a short report: what you did, what you verified, what is left."
+# Opus is the session model so that relay's tag can route down to Sonnet and escalate back.
+claude -p "$prompt" --model opus --permission-mode auto > "$log" 2>&1
+code=$?
+echo "relay-run: \"$title\" finished (exit $code). Log: $log"
+tail -c 1500 "$log"
+exit $code

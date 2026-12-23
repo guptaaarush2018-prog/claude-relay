@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
 import type { Route } from '../types'
+import { checkLeak, describeGap, measureGap } from './leak'
 
 const SOFT = 100_000 // hand off at the next natural stopping point
 const HARD = 150_000 // hand off now
@@ -55,12 +56,32 @@ const contextTokens = async ($: EngineInterface) => (await $.session.usage()).co
 
 const k = (tokens: number) => `${Math.round(tokens / 1000)}k`
 
+// The limits cover the whole account, so one file serves every session, and
+// bin/relay-usage can print it for a session that has no reading of its own.
+async function saveLimits($: EngineInterface, limits: readonly SessionRateLimit[]) {
+  if (!limits.length) return
+  const dir = `${await $.env.get('HOME')}/.claude/relay`
+  await $.process.run(['mkdir', '-p', dir])
+  await $.fs.write(`${dir}/usage.json`, `${JSON.stringify({ at: await $.clock.now(), rateLimits: limits })}\n`)
+}
+
+const describeLimits = (limits: readonly SessionRateLimit[], now: number) =>
+  limits
+    .map(l => {
+      const left = l.resetsAt ? Math.round((Date.parse(l.resetsAt) - now) / 60_000) : undefined
+      return `${l.kind} ${l.percentUsed}%${left === undefined ? '' : `, resets in ${left} min`}`
+    })
+    .join('; ')
+
 type Job = { model: 'opus' | 'sonnet'; title: string; notes: string }
 
 let nudgedAt = 0
 // A "continue" handoff waiting for its turn to end, then for the compaction.
 let waiting: Job | undefined
 let replacing: string | undefined
+// A leak warning Claude should pass on with the next prompt; a toast is easy to miss.
+let leak: string | undefined
+let isChecking = false
 
 // Same tab, no Enter: the conversation is swapped for the notes, then the
 // work goes on as a new prompt. It runs as the /compact command because
@@ -94,6 +115,7 @@ export const register: Register = on => {
       description: `Moves work to a fresh context so the old one stops being re-read. Writes your notes to a file and starts from them.
 kind "continue": when your turn ends, this conversation is replaced by your notes and the work resumes in this tab by itself. Use it when relay says context is high, at a clean stopping point.
 kind "branch": a separate, self-contained piece of work opens in a new tab, which the user starts, and you carry on here. Use it when an easy piece worth roughly 5+ tool calls comes up; do smaller pieces yourself. Never branch work that edits files you are also editing.
+start "auto" (branch only): for when the user is away. The branch runs as a background session in dir instead of a tab, with no Enter needed, and writes its report to a log beside the notes.
 model: "sonnet" for clear edits, following a plan, or mechanical work. "opus" for unknown-cause bugs, design, or anything touching saves, money or security. If unsure, "opus".
 The fresh context has only your notes, so make them complete but under 500 words.`,
       inputSchema: {
@@ -107,8 +129,18 @@ The fresh context has only your notes, so make them complete but under 500 words
           state: { type: 'string', description: 'What is done and verified, what is not, what failed and why' },
           files: { type: 'string', description: 'Paths that matter, with line ranges, one per line' },
           next_steps: { type: 'string', description: 'What to do, in order, and how to tell it is done' },
+          start: { type: 'string', enum: ['user', 'auto'], description: 'Branch only. Default "user"' },
+          dir: { type: 'string', description: 'Branch with start "auto": the folder to work in. Default: this project' },
         },
       },
+    })
+    await $.tool.register({
+      name: 'usage',
+      title: 'Usage',
+      isDeferred: false,
+      description:
+        "Reads how much of the account's 5-hour and weekly limits is used and when each resets, plus this session's context size. Use it to pick a stopping point before a limit runs out.",
+      inputSchema: { type: 'object', properties: {} },
     })
     await $.tool.register({
       name: 'escalate',
@@ -130,14 +162,39 @@ The fresh context has only your notes, so make them complete but under 500 words
     return next(e)
   })
 
+  // Runs beside the session, never in its way: a failed check is just skipped.
+  on('session.measure', async ($, e, next) => {
+    if (e.changed.includes('rateLimits')) void saveLimits($, e.rateLimits).catch(() => undefined)
+    if (e.changed.includes('rateLimits') && !isChecking) {
+      isChecking = true
+      void checkLeak($, e.rateLimits)
+        .then(warning => {
+          if (!warning) return
+          leak = warning
+          $.ui.toast(`relay: ${warning} Something else may be using your account.`)
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          isChecking = false
+        })
+    }
+    return next(e)
+  })
+
   // Pick the model on the first prompt, before anything is cached. After that
   // only ever move up: each switch re-caches the whole conversation.
   on('prompt.submit', async ($, e, next) => {
     if (e.command || e.isMeta) return next(e)
-    const current = await read($, route)
-    if (current === 'off') return next(e)
-
     const notes: string[] = []
+    if (leak) {
+      notes.push(
+        `relay: ${leak} Tell the user this in one line, and that the rest may come from another device or a cloud session (claude.ai/code), or from deleted logs. Then do what they asked.`,
+      )
+      leak = undefined
+    }
+    const current = await read($, route)
+    if (current === 'off') return notes.length ? next({ ...e, context: [...(e.context ?? []), ...notes] }) : next(e)
+
     const tag = TAG.exec(e.text)?.[1] as 'opus' | 'sonnet' | undefined
     if (current === 'pending') {
       let to: 'opus' | 'sonnet' = 'opus'
@@ -220,6 +277,15 @@ The fresh context has only your notes, so make them complete but under 500 words
     return { result: 'Your next step runs on Opus.' }
   })
 
+  on('tool.call', { tool: 'mcp__relay__usage' }, async $ => {
+    const usage = await $.session.usage()
+    void saveLimits($, usage.rateLimits).catch(() => undefined)
+    const limits = usage.rateLimits.length
+      ? describeLimits(usage.rateLimits, await $.clock.now())
+      : 'no reading yet (it arrives with the first reply on a subscription)'
+    return { result: `Limits: ${limits}. Context: ${k(usage.context.tokens ?? 0)}.` }
+  })
+
   on('tool.call', { tool: 'mcp__relay__handoff' }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: 'Only the main session can hand off.' }
     const input = e as unknown as Record<string, string | undefined>
@@ -255,6 +321,25 @@ The fresh context has only your notes, so make them complete but under 500 words
       }
     }
 
+    if (input.start === 'auto') {
+      const log = path.replace(/\.md$/, '.log')
+      const ran = await $.process.run([
+        'sh',
+        '-c',
+        'nohup "$0" "$@" > /dev/null 2>&1 &',
+        `${$.plugin.root}/bin/relay-run`,
+        input.dir || root,
+        model,
+        path,
+        title,
+      ])
+      return ran.exitCode === 0
+        ? {
+            result: `Handoff saved to ${path}. A background session is running it on ${model} in ${input.dir || root}; nobody needs to start it. Its report lands in ${log}. Carry on with your own work and read the log when you need the result.`,
+          }
+        : { deny: `Handoff saved to ${path}, but the background session did not start: ${ran.stderr}` }
+    }
+
     const prompt = `[relay:${model}] ${title}. Read ${path} and carry out its next steps. Open only the files it names unless you need more.`
     const isVSCode = (await $.env.get('CLAUDE_CODE_ENTRYPOINT')) === 'claude-vscode'
     let isOpen = false
@@ -277,6 +362,10 @@ The fresh context has only your notes, so make them complete but under 500 words
     else if (arg) return { text: 'Usage: /relay [auto|opus|sonnet|off]' }
     const now = await read($, route)
     const label = now === 'pending' ? 'auto (decides on your next prompt)' : now
-    return { text: `relay: ${label}. Context: ${k(await contextTokens($))}. Hands off at ${k(SOFT)}, hard limit ${k(HARD)}.` }
+    const usage = await $.session.usage()
+    const gap = await measureGap($, usage.rateLimits).catch(() => undefined)
+    return {
+      text: `relay: ${label}. Context: ${k(usage.context.tokens ?? 0)}. Hands off at ${k(SOFT)}, hard limit ${k(HARD)}.${gap ? ` ${describeGap(gap)}` : ''}`,
+    }
   })
 }
