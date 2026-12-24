@@ -422,9 +422,12 @@ class EndToEnd(unittest.TestCase):
         os.environ["FAKE_NEXT"] = json.dumps([{"dir": str(self.proj), "model": "sonnet", "notes": str(self.notes), "title": "Fix thing"}])
         self.saved_read_load = orch.read_load
         orch.read_load = lambda: (1.0, 10, 50.0)  # a calm machine, whatever the real one is doing
+        self.saved_baseline = orch.SWAP_BASELINE_SECONDS
+        orch.SWAP_BASELINE_SECONDS = 0  # no real waiting in tests
 
     def tearDown(self):
         orch.read_load = self.saved_read_load
+        orch.SWAP_BASELINE_SECONDS = self.saved_baseline
         for k, v in self.saved.items():
             if v is None:
                 os.environ.pop(k, None)
