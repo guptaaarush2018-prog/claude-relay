@@ -37,6 +37,16 @@ Then type `/relay`. If it answers with a route and a context size, you're set. R
 
 About 60% of my own usage was Claude re-reading old context. When I took about five weeks of my session logs and simulated a handoff at 100k tokens, total usage came out roughly **19 to 30% lower**.
 
+```mermaid
+xychart-beta
+    title "Total usage over five weeks of my logs (no handoffs = 100)"
+    x-axis ["No handoffs", "Handoff at 100k, best case", "Handoff at 100k, worst case"]
+    y-axis "Relative usage" 0 --> 100
+    bar [100, 70, 81]
+```
+
+The chart just redraws the 19 to 30% range from the sentence above: 100 minus 30 is 70, and 100 minus 19 is 81. Those two numbers are the only results of the simulation kept in this repo. The script and the logs it read aren't here, and the 50k run below isn't charted because no number for it was kept.
+
 That's a simulation on one person's logs, so treat it as a rough guide. Long sessions gain the most, and sessions that never reach 100k gain nothing from handoffs. The model routing comes on top of that and isn't in the number: easy sessions run on Sonnet, minus one tiny Haiku call to make the choice.
 
 You might think an earlier handoff would save more. I tried 50k, and it cost more, because every fresh start has to load the system prompt, tools and project notes again.
@@ -57,6 +67,10 @@ To turn it off everywhere: `claude plugin disable relay@claude-tools`
 ## Running while you are away
 
 When I'm away for a while I still want work on my projects to move, but a single long session would spend most of the limit re-reading itself. So `relay-orchestrate` runs short sessions in a loop instead. Each cycle starts a fresh planning session in `~/Developer/Orchestrator`, which reads `RULES.md`, `PROJECTS.md` and the reports from the last cycle, updates the project list and writes handoff notes for up to two tasks. The script checks the list, runs each task with `relay-run` on a different project and waits for them to finish. It pauses when the 5-hour limit reaches 90% or the weekly one reaches 97%, and picks up again after the reset.
+
+Before the first run, make the folder and put a `RULES.md` in it that says what workers may and may not do, including any projects that are out of scope. The script won't start without it. Add a `PROJECTS.md` with your projects and their open tasks, which the planner reads and keeps up to date. The script also needs Python 3 and the `claude` command on your PATH, and the command below runs it from a clone of this repo.
+
+The folder is `~/Developer/Orchestrator` unless you set `RELAY_ORCHESTRATOR_DIR` or pass `--dir`, and `--dir` wins if you use both. The paths below use the default.
 
 Start it from a terminal and leave it running:
 

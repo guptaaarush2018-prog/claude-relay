@@ -1,6 +1,7 @@
 {
   "name": "relay",
   "version": "0.3.0",
+  "author": { "name": "guptaaarush2018-prog" },
   "description": "Picks Opus or Sonnet from the first prompt, and hands off to a fresh session before context gets expensive. Warns when something outside this machine is using your limit",
   "types": "./types/index.d.ts"
 }

@@ -414,7 +414,9 @@ class EndToEnd(unittest.TestCase):
         bindir.mkdir()
         (bindir / "claude").write_text(FAKE_CLAUDE)
         (bindir / "claude").chmod(0o755)
-        self.saved = {k: os.environ.get(k) for k in ("HOME", "PATH", "FAKE_NEXT", "FAKE_PLAN_FAIL", "FAKE_WORKER_OUT", "FAKE_WORKER_CODE")}
+        self.saved = {k: os.environ.get(k) for k in ("HOME", "PATH", "FAKE_NEXT", "FAKE_PLAN_FAIL", "FAKE_WORKER_OUT", "FAKE_WORKER_CODE",
+                                                     "RELAY_ORCHESTRATOR_DIR")}
+        os.environ.pop("RELAY_ORCHESTRATOR_DIR", None)
         os.environ["HOME"] = str(self.home)
         os.environ["PATH"] = f"{bindir}:{os.environ['PATH']}"
         os.environ["FAKE_NEXT"] = json.dumps([{"dir": str(self.proj), "model": "sonnet", "notes": str(self.notes), "title": "Fix thing"}])
@@ -444,6 +446,23 @@ class EndToEnd(unittest.TestCase):
         self.assertRegex(lines[1], r"\| usage: no reading$")
         self.assertFalse(self.notes.with_suffix(".log").exists())  # nothing launched
         self.assertFalse((self.orch / "orchestrate.lock").exists())
+
+    def test_orchestrator_dir_from_env(self):
+        other = self.home / "elsewhere"
+        other.mkdir()
+        (other / "RULES.md").write_text("rules")
+        (self.orch / "RULES.md").unlink()  # the default folder would now fail
+        os.environ["RELAY_ORCHESTRATOR_DIR"] = str(other)
+        code, out = self.run_main("--dry-run", "--once")
+        orch.drop_lock(other / "orchestrate.lock")
+        self.assertEqual(code, 0, out)
+        self.assertTrue((other / "LOG.md").exists(), out)
+
+    def test_dir_flag_beats_env(self):
+        os.environ["RELAY_ORCHESTRATOR_DIR"] = str(self.home / "missing")
+        code, out = self.run_main("--dry-run", "--once", "--dir", str(self.orch))
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.orch / "LOG.md").exists(), out)
 
     def test_once_runs_worker(self):
         os.environ["FAKE_WORKER_OUT"] = "Claude AI usage limit reached|123"
