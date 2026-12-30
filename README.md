@@ -66,6 +66,8 @@ nohup relay/bin/relay-orchestrate --until 2027-01-12 > ~/Developer/Orchestrator/
 
 To stop it, run `touch ~/Developer/Orchestrator/STOP`. It stops before the next cycle and lets running workers finish, so delete the file before you start it again. Every worker gets a line in `~/Developer/Orchestrator/LOG.md` with its project, model, exit code, minutes and the path of its full log. Try `--dry-run` first: it plans one cycle and logs what it would run without starting any workers. See `--help` for the other options.
 
+Workers start with everything I have loaded, which is about 27,000 tokens that every step re-reads. Set `RELAY_LEAN=1` before starting the orchestrator and `relay-run` starts each worker with only Bash, Read, Edit, Write and Skill, and no MCP servers apart from relay's own. That brings the first request down to about 11,800 tokens, and the plugins and their hooks still work. If a task needs more, its notes can say so on a line of its own, such as `MCP: Roblox_Studio` or `Tools: WebSearch, Agent`. The server is looked up in the project's `.mcp.json` and in `~/.claude.json`, and if it isn't found the worker gets the normal start. `relay-run --dry-run DIR MODEL NOTES` prints the command without running it. The measurements are in [`relay/docs/lean-start.md`](relay/docs/lean-start.md).
+
 # workbench
 
 A second plugin in this repo. It gives Claude four commands that each do a several-step job in one step, because every extra step re-reads the conversation. You can run them yourself too, from `workbench/bin`.
