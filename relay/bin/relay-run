@@ -1,20 +1,87 @@
 #!/bin/bash
 # Run a handoff in a background session, with nobody at the keyboard.
-# Usage: relay-run DIR MODEL NOTES [TITLE]
+# Usage: relay-run [--dry-run] DIR MODEL NOTES [TITLE]
 # The session's output goes to NOTES with .log in place of .md; its tail is printed at the end.
+# --dry-run prints the command it would run and runs nothing.
+# RELAY_LEAN=1 starts the worker with fewer tools: Bash, Read, Edit, Write and Skill, plus any a
+# "Tools: A, B" line in the notes adds, and no MCP servers but relay's own and any a
+# "MCP: name, name" line names (looked up in .mcp.json and ~/.claude.json). If a named server
+# can't be found, the worker gets the normal full start. Without RELAY_LEAN the command is unchanged.
 set -u
-if [ $# -lt 3 ]; then echo "Usage: relay-run DIR MODEL NOTES [TITLE]" >&2; exit 2; fi
+dry=0
+if [ "${1:-}" = --dry-run ]; then dry=1; shift; fi
+if [ $# -lt 3 ]; then echo "Usage: relay-run [--dry-run] DIR MODEL NOTES [TITLE]" >&2; exit 2; fi
 dir=$1 model=$2 notes=$3
 title=${4:-$(basename "$notes" .md)}
 case $model in opus|sonnet) ;; *) echo "relay-run: model must be opus or sonnet" >&2; exit 2 ;; esac
 [ -d "$dir" ] || { echo "relay-run: no folder $dir" >&2; exit 2; }
 [ -f "$notes" ] || { echo "relay-run: no notes file $notes" >&2; exit 2; }
 log=${notes%.md}.log
+# Read the notes' Tools: and MCP: lines before the cd, since NOTES may be a relative path.
+if [ "${RELAY_LEAN:-}" = 1 ]; then
+  extra=$(sed -n 's/^Tools:[[:space:]]*//p' "$notes" | head -n 1 | tr -d ' \r')
+  servers=$(sed -n 's/^MCP:[[:space:]]*//p' "$notes" | head -n 1 | tr ',\r' '  ')
+fi
 cd "$dir" || exit 2
 prompt="[relay:$model] $title. Read $notes and carry out its next steps. Open only the files it names unless you need more. Nobody is at the keyboard: do not ask questions; decide and note the decision. Never push, publish, send, delete work or spend money. End with a short report: what you did, what you verified, what is left."
 # Opus is the session model so that relay's tag can route down to Sonnet and escalate back.
-claude -p "$prompt" --model opus --permission-mode auto > "$log" 2>&1
+cmd=(claude -p "$prompt" --model opus --permission-mode auto)
+mcpfile=
+if [ "${RELAY_LEAN:-}" = 1 ]; then
+  tools="Bash,Read,Edit,Write,Skill"
+  [ -n "$extra" ] && tools="$tools,$extra"
+  lean=(--strict-mcp-config --tools "$tools")
+  if [ -n "${servers// /}" ] && [ "${servers// /}" != none ]; then
+    mcpfile=$(mktemp "${TMPDIR:-/tmp}/relay-mcp.XXXXXX") || exit 2
+    # shellcheck disable=SC2086 # split the names on spaces
+    if python3 - "$PWD" "$mcpfile" $servers <<'PY'
+import json, os, sys
+from pathlib import Path
+here, out, names = Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
+scopes = []
+try:
+    scopes.append(json.loads((here / ".mcp.json").read_text()).get("mcpServers", {}))
+except (OSError, ValueError):
+    pass
+try:
+    user = json.loads((Path(os.environ["HOME"]) / ".claude.json").read_text())
+except (OSError, ValueError):
+    user = {}
+projects = user.get("projects", {})
+for p in [here, *here.parents]:
+    scopes.append(projects.get(str(p), {}).get("mcpServers", {}))
+scopes.append(user.get("mcpServers", {}))
+scopes += [v.get("mcpServers", {}) for v in projects.values()]
+found, missing = {}, []
+for n in names:
+    cfg = next((s[n] for s in scopes if n in s), None)
+    if cfg is None:
+        missing.append(n)
+    else:
+        found[n] = cfg
+if missing:
+    print("relay-run: MCP server not found: " + ", ".join(missing), file=sys.stderr)
+    sys.exit(1)
+with open(out, "w") as f:
+    json.dump({"mcpServers": found}, f)
+PY
+    then
+      lean+=(--mcp-config "$mcpfile")
+    else
+      echo "relay-run: starting with the full setup instead of the lean one" >&2
+      lean=()
+    fi
+  fi
+  cmd+=("${lean[@]+"${lean[@]}"}")
+fi
+if [ $dry = 1 ]; then
+  printf '%q ' "${cmd[@]}"; echo "> $(printf '%q' "$log") 2>&1"
+  [ -n "$mcpfile" ] && rm -f "$mcpfile"
+  exit 0
+fi
+"${cmd[@]}" > "$log" 2>&1
 code=$?
+[ -n "$mcpfile" ] && rm -f "$mcpfile"
 echo "relay-run: \"$title\" finished (exit $code). Log: $log"
 tail -c 1500 "$log"
 exit $code
