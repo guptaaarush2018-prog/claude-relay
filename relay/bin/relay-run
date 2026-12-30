@@ -7,10 +7,19 @@
 # "Tools: A, B" line in the notes adds, and no MCP servers but relay's own and any a
 # "MCP: name, name" line names (looked up in .mcp.json and ~/.claude.json). If a named server
 # can't be found, the worker gets the normal full start. Without RELAY_LEAN the command is unchanged.
-# A worker that calls mcp__relay__handoff kind "continue" writes its new notes' model, path and title
-# to the file named in RELAY_NEXT. When it exits 0, relay-run starts a fresh session on those notes
-# with the same folder and lean settings, up to RELAY_MAX_CONTINUES times (default 3). Past the cap
-# it exits 3 and prints the notes it did not run. Each session logs beside its own notes.
+# Handoffs: each session gets two files of its own. A "continue" handoff writes its model, notes
+# path and title to RELAY_NEXT (three lines, the 0.5 format). A "branch" handoff appends one
+# line, MODEL<tab>DIR<tab>NOTES<tab>TITLE, to RELAY_BRANCHES. After a session exits 0, relay-run
+# starts a fresh session on its "continue" notes, with the same lean settings. When the main
+# chain (the first session and its continuations) ends, it runs each queued branch, one at a
+# time, in the branch's folder; a branch may continue or branch again. A session that fails
+# ends its own chain, and the branches it queued are not run; the others still are.
+# RELAY_MAX_SESSIONS (default 4; RELAY_MAX_CONTINUES is read if it is unset) caps the extra
+# sessions one call starts, continuations and branches together. Past the cap relay-run prints
+# every notes file it did not run. Exit: 0 if every session exited 0, else the first non-zero
+# code (3 for the cap, 4 for missing notes, 2 for a missing branch folder).
+# Each session logs beside its own notes.
+set -u
 set -u
 dry=0
 if [ "${1:-}" = --dry-run ]; then dry=1; shift; fi
@@ -28,6 +37,7 @@ if [ "${RELAY_LEAN:-}" = 1 ]; then
   servers=$(sed -n 's/^MCP:[[:space:]]*//p' "$notes" | head -n 1 | tr ',\r' '  ')
 fi
 cd "$dir" || exit 2
+dir=$PWD
 prompt_for() { # MODEL TITLE NOTES
   echo "[relay:$1] $2. Read $3 and carry out its next steps. Open only the files it names unless you need more. Nobody is at the keyboard: do not ask questions; decide and note the decision. Never push, publish, send, delete work or spend money. End with a short report: what you did, what you verified, what is left."
 }
@@ -86,37 +96,86 @@ if [ $dry = 1 ]; then
   [ -n "$mcpfile" ] && rm -f "$mcpfile"
   exit 0
 fi
-# Only this run's own worker knows this file, so another run's handoff is never picked up.
+# Only this run's own workers know these files, so another run's handoff is never picked up.
 nextfile=$(mktemp "${TMPDIR:-/tmp}/relay-next.XXXXXX") || exit 2
-max=${RELAY_MAX_CONTINUES:-3}
-case $max in ''|*[!0-9]*) max=3 ;; esac
-n=0 code=0
-while :; do
-  : > "$nextfile"
+branchfile=$(mktemp "${TMPDIR:-/tmp}/relay-branches.XXXXXX") || exit 2
+max=${RELAY_MAX_SESSIONS:-${RELAY_MAX_CONTINUES:-4}}
+case $max in ''|*[!0-9]*) max=4 ;; esac
+extra=0 code=0 capped=0 lastlog=$log
+qm=() qd=() qn=() qt=() # queued branches: model, folder, notes, title
+failed=() orphans=() unrun=()
+fail() { [ "$code" -eq 0 ] && code=$1; }
+
+# One session: MODEL DIR NOTES TITLE. Sets rc, the continue it asked for (nmodel nnotes ntitle)
+# and the branches it queued (pm pd pn pt).
+session() {
+  : > "$nextfile"; : > "$branchfile"
+  cmd[2]=$(prompt_for "$1" "$4" "$3")
+  lastlog=${3%.md}.log
   # claude -p adds whatever is on stdin to the prompt, and dispatch's stdin is the first task's text.
-  RELAY_NEXT=$nextfile "${cmd[@]}" < /dev/null > "$log" 2>&1
-  code=$?
-  echo "relay-run: \"$title\" finished (exit $code). Log: $log"
-  { read -r nmodel; read -r nnotes; read -r ntitle; } < "$nextfile"
-  [ -n "${nnotes:-}" ] || break
-  if [ $code -ne 0 ]; then
-    echo "relay-run: stopped after exit $code; handoff notes not run: $nnotes"; break
-  fi
-  case ${nmodel:-} in opus|sonnet) ;; *) nmodel=$model ;; esac
-  if [ ! -f "$nnotes" ]; then
-    echo "relay-run: handoff notes missing: $nnotes" >&2; code=4; break
-  fi
-  if [ $n -ge "$max" ]; then
-    echo "relay-run: continuation cap ($max) reached; handoff notes not run: $nnotes" | tee /dev/stderr
-    code=3; break
-  fi
-  n=$((n + 1))
-  title=${ntitle:-$(basename "$nnotes" .md)} notes=$nnotes log=${nnotes%.md}.log
-  echo "relay-run: continuing ($n of $max) on $nmodel: $notes"
-  cmd[2]=$(prompt_for "$nmodel" "$title" "$notes")
+  (cd "$2" && RELAY_NEXT=$nextfile RELAY_BRANCHES=$branchfile exec "${cmd[@]}") < /dev/null > "$lastlog" 2>&1
+  rc=$?
+  echo "relay-run: \"$4\" finished (exit $rc). Log: $lastlog"
   nmodel= nnotes= ntitle=
+  { read -r nmodel; read -r nnotes; read -r ntitle; } < "$nextfile"
+  pm=() pd=() pn=() pt=()
+  local a b c d
+  while IFS=$'\t' read -r a b c d; do
+    [ -n "$c" ] || continue
+    pm+=("$a"); pd+=("${b:-$2}"); pn+=("$c"); pt+=("$d")
+  done < "$branchfile"
+}
+
+# A session and its continuations: MODEL DIR NOTES TITLE.
+chain() {
+  local m=$1 d=$2 nt=$3 t=$4 i
+  while :; do
+    session "$m" "$d" "$nt" "$t"
+    if [ "$rc" -ne 0 ]; then
+      fail "$rc"; failed+=("$nt")
+      [ -n "${nnotes:-}" ] && echo "relay-run: stopped after exit $rc; handoff notes not run: $nnotes" && orphans+=("$nnotes")
+      orphans+=(${pn[@]+"${pn[@]}"})
+      return
+    fi
+    i=0
+    while [ $i -lt ${#pn[@]} ]; do
+      qm+=("${pm[$i]}"); qd+=("${pd[$i]}"); qn+=("${pn[$i]}"); qt+=("${pt[$i]}")
+      echo "relay-run: branch queued: ${pn[$i]}"
+      i=$((i + 1))
+    done
+    [ -n "${nnotes:-}" ] || return
+    case ${nmodel:-} in opus|sonnet) ;; *) nmodel=$m ;; esac
+    if [ ! -f "$nnotes" ]; then
+      echo "relay-run: handoff notes missing: $nnotes" >&2; fail 4; failed+=("$nnotes"); return
+    fi
+    if [ $extra -ge "$max" ]; then capped=1; unrun+=("$nnotes"); return; fi
+    extra=$((extra + 1))
+    m=$nmodel nt=$nnotes t=${ntitle:-$(basename "$nnotes" .md)}
+    echo "relay-run: continuing ($extra of $max) on $m: $nt"
+  done
+}
+
+chain "$model" "$dir" "$notes" "$title"
+# Branches run one at a time after the main chain: one heavy job at a time.
+q=0
+while [ $q -lt ${#qn[@]} ]; do
+  bm=${qm[$q]} bd=${qd[$q]} bn=${qn[$q]} bt=${qt[$q]}
+  q=$((q + 1))
+  if [ $capped = 1 ] || [ $extra -ge "$max" ]; then capped=1; unrun+=("$bn"); continue; fi
+  case $bm in opus|sonnet) ;; *) bm=$model ;; esac
+  if [ ! -f "$bn" ]; then echo "relay-run: branch notes missing: $bn" >&2; fail 4; failed+=("$bn"); continue; fi
+  if [ ! -d "$bd" ]; then echo "relay-run: no folder $bd for branch $bn" >&2; fail 2; failed+=("$bn"); continue; fi
+  extra=$((extra + 1))
+  echo "relay-run: branch ($extra of $max) on $bm in $bd: $bn"
+  chain "$bm" "$bd" "$bn" "${bt:-$(basename "$bn" .md)}"
 done
-rm -f "$nextfile"
+if [ $capped = 1 ]; then
+  fail 3
+  for f in "${unrun[@]}"; do echo "relay-run: session cap ($max) reached; handoff notes not run: $f" | tee /dev/stderr; done
+fi
+for f in ${orphans[@]+"${orphans[@]}"}; do echo "relay-run: not run, its session failed: $f"; done
+for f in ${failed[@]+"${failed[@]}"}; do echo "relay-run: failed: $f"; done
+rm -f "$nextfile" "$branchfile"
 [ -n "$mcpfile" ] && rm -f "$mcpfile"
-tail -c 1500 "$log"
+tail -c 1500 "$lastlog"
 exit $code

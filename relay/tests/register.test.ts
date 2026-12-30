@@ -243,3 +243,35 @@ test('a continue handoff compacts to the notes when the turn ends', async ($, on
   expect(s.ran[0]?.args).toContain('# Fix the Login Page!')
   expect(s.submitted.at(-1)).toContain('Continue "Fix the Login Page!"')
 })
+
+const queued = (start: string, dir: string | undefined, where: string) =>
+  test(`under relay-run a ${start} branch is queued for relay-run`, async ($, on) => {
+    const path = `/home/u/.claude/handoffs/${NOW}-fix-the-login-page.md`
+    const s = engine(on, { env: { RELAY_NEXT: '/tmp/next.txt', RELAY_BRANCHES: '/tmp/branches.txt' } })
+    const out = JSON.stringify(await $.tool.call(handoff({ start, ...(dir ? { dir } : {}) }) as any))
+    expect(s.writes.map(w => w.path)).toEqual([path])
+    const sh = s.runs.filter(r => r[0] === 'sh')
+    expect(sh.length).toBe(1)
+    expect(sh[0]?.slice(3)).toEqual(['/tmp/branches.txt', `sonnet\t${where}\t${path}\tFix the Login Page!`])
+    expect(out).toContain(`relay-run runs this branch on sonnet in ${where} after this session's work ends`)
+    expect(out).toContain(path.replace(/\.md$/, '.log'))
+    expect(out).toContain('do not wait for the branch')
+    expect(out).not.toContain('No tab could be opened')
+    expect(out).not.toContain('background session is running')
+  })
+queued('user', undefined, '/work/proj')
+queued('auto', '/other', '/other')
+
+test('an older relay-run (RELAY_NEXT only) keeps the paste answer', async ($, on) => {
+  const s = engine(on, { env: { RELAY_NEXT: '/tmp/next.txt' } })
+  const out = JSON.stringify(await $.tool.call(handoff({}) as any))
+  expect(out).toContain('No tab could be opened')
+  expect(s.runs.filter(r => r[0] === 'sh').length).toBe(0)
+})
+
+test('an older relay-run (RELAY_NEXT only) keeps the background auto branch', async ($, on) => {
+  const s = engine(on, { env: { RELAY_NEXT: '/tmp/next.txt' } })
+  const out = JSON.stringify(await $.tool.call(handoff({ start: 'auto' }) as any))
+  expect(out).toContain('background session is running it')
+  expect(s.runs.find(r => r[0] === 'sh')?.[3]).toContain('/bin/relay-run')
+})

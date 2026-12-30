@@ -122,7 +122,7 @@ class RelayRunTest(unittest.TestCase):
 
 # Plays one entry of FAKE_PLAN per call: write the given handoff to RELAY_NEXT (as the
 # handoff tool does), print, then exit with the given code. Each call's argv and
-# RELAY_NEXT are appended to FAKE_CALLS.
+# RELAY_NEXT are appended to FAKE_CALLS. "branches" are appended to RELAY_BRANCHES the same way.
 PLAN_CLAUDE = """#!/usr/bin/env python3
 import json, os, sys
 calls = os.environ["FAKE_CALLS"]
@@ -130,7 +130,14 @@ n = sum(1 for _ in open(calls)) if os.path.exists(calls) else 0
 plan = json.load(open(os.environ["FAKE_PLAN"]))
 step = plan[n] if n < len(plan) else {}
 with open(calls, "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "next": os.environ.get("RELAY_NEXT"), "stdin": sys.stdin.read()}) + "\\n")
+    f.write(json.dumps({"argv": sys.argv[1:], "next": os.environ.get("RELAY_NEXT"),
+                        "branches": os.environ.get("RELAY_BRANCHES"), "cwd": os.getcwd(),
+                        "stdin": sys.stdin.read()}) + "\\n")
+for b in step.get("branches", []):
+    notes = os.path.join(os.environ["FAKE_DIR"], b["slug"] + ".md")
+    open(notes, "w").write("# " + b["slug"] + "\\n")
+    with open(os.environ["RELAY_BRANCHES"], "a") as q:
+        q.write("\\t".join([b.get("model", "sonnet"), b.get("dir", os.getcwd()), notes, b["slug"].upper()]) + "\\n")
 h = step.get("handoff")
 if h:
     notes = os.path.join(os.environ["FAKE_DIR"], h["slug"] + ".md")
@@ -197,7 +204,7 @@ class ContinueTest(unittest.TestCase):
         self.assertEqual([c["stdin"] for c in calls], ["", ""], "no session reads the task text on stdin")
         self.assertIn("session 1 ok", (self.tmp / "task.log").read_text())
         self.assertIn("session 2 ok", (self.tmp / "part-2.log").read_text())
-        self.assertIn(f"continuing (1 of 3) on sonnet: {nxt}", r.stdout)
+        self.assertIn(f"continuing (1 of 4) on sonnet: {nxt}", r.stdout)
         self.assertTrue(r.stdout.rstrip().endswith("session 2 ok"), "the tail is the last session's")
 
     def test_cap_stops_with_the_pending_notes(self):
@@ -213,6 +220,88 @@ class ContinueTest(unittest.TestCase):
         self.assertEqual(r.returncode, 5)
         self.assertEqual(len(calls), 2)
         self.assertIn(f"stopped after exit 5; handoff notes not run: {self.tmp / 'b.md'}", r.stdout)
+
+    @staticmethod
+    def branch(slug, **kw):
+        return {"slug": slug, **kw}
+
+    def prompts(self, calls):
+        return [c["argv"][1].split(". Read ")[0] for c in calls]
+
+    def test_one_branch_then_finish(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        r, calls = self.run_plan([{"branches": [self.branch("b1", model="opus", dir=str(other))]}, {}],
+                                 RELAY_LEAN="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.prompts(calls), ["[relay:opus] T", "[relay:opus] B1"])
+        self.assertEqual(calls[1]["cwd"], str(other.resolve()))
+        self.assertEqual(calls[0]["argv"][2:], calls[1]["argv"][2:], "same lean settings as the first session")
+        self.assertEqual(calls[1]["stdin"], "")
+        self.assertIn(f"branch (1 of 4) on opus in {other}: {self.tmp / 'b1.md'}", r.stdout)
+        self.assertIn("session 2 ok", (self.tmp / "b1.log").read_text())
+        self.assertTrue(r.stdout.rstrip().endswith("session 2 ok"))
+        self.assertFalse(Path(calls[0]["branches"]).exists(), "queue file is removed")
+
+    def test_branch_waits_for_the_main_chain(self):
+        plan = [{**self.handoff("part-2"), "branches": [self.branch("b1")]}, {}, {}]
+        r, calls = self.run_plan(plan)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.prompts(calls), ["[relay:opus] T", "[relay:sonnet] PART-2", "[relay:sonnet] B1"])
+        self.assertEqual(calls[2]["cwd"], str(self.work.resolve()), "branch defaults to the project folder")
+        self.assertIn("continuing (1 of 4)", r.stdout)
+        self.assertIn("branch (2 of 4)", r.stdout)
+
+    def test_branch_that_branches_and_continues(self):
+        plan = [{"branches": [self.branch("b1"), self.branch("b2")]},
+                {**self.handoff("b1-part-2"), "branches": [self.branch("b3")]}, {}, {}, {}]
+        r, calls = self.run_plan(plan)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.prompts(calls), ["[relay:opus] T", "[relay:sonnet] B1", "[relay:sonnet] B1-PART-2",
+                                               "[relay:sonnet] B2", "[relay:sonnet] B3"])
+
+    def test_cap_counts_continues_and_branches(self):
+        plan = [{**self.handoff("c1"), "branches": [self.branch("b1")]},
+                {**self.handoff("c2"), "branches": [self.branch("b2")]}, {}, {}]
+        r, calls = self.run_plan(plan, RELAY_MAX_SESSIONS="2")
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(self.prompts(calls), ["[relay:opus] T", "[relay:sonnet] C1", "[relay:sonnet] C2"],
+                         "the main chain runs first")
+        for f in ("b1", "b2"):
+            self.assertIn(f"cap (2) reached; handoff notes not run: {self.tmp / (f + '.md')}", r.stdout)
+
+    def test_max_continues_still_caps(self):
+        r, calls = self.run_plan([{"branches": [self.branch("b1"), self.branch("b2")]}, {}, {}],
+                                 RELAY_MAX_CONTINUES="1")
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(len(calls), 2)
+        self.assertIn(f"handoff notes not run: {self.tmp / 'b2.md'}", r.stdout)
+
+    def test_failing_branch_then_a_good_one(self):
+        plan = [{"branches": [self.branch("bad"), self.branch("good")]},
+                {**self.handoff("bad-2"), "branches": [self.branch("bad-child")], "exit": 6}, {}]
+        r, calls = self.run_plan(plan)
+        self.assertEqual(r.returncode, 6)
+        self.assertEqual(self.prompts(calls), ["[relay:opus] T", "[relay:sonnet] BAD", "[relay:sonnet] GOOD"])
+        self.assertIn(f"failed: {self.tmp / 'bad.md'}", r.stdout)
+        self.assertIn(f"not run, its session failed: {self.tmp / 'bad-child.md'}", r.stdout)
+        self.assertIn(f"stopped after exit 6; handoff notes not run: {self.tmp / 'bad-2.md'}", r.stdout)
+        self.assertTrue(r.stdout.rstrip().endswith("session 3 ok"))
+
+    def test_failed_main_session_still_runs_earlier_branches(self):
+        plan = [{**self.handoff("part-2"), "branches": [self.branch("b1")]},
+                {"branches": [self.branch("b2")], "exit": 5}, {}]
+        r, calls = self.run_plan(plan)
+        self.assertEqual(r.returncode, 5)
+        self.assertEqual(self.prompts(calls), ["[relay:opus] T", "[relay:sonnet] PART-2", "[relay:sonnet] B1"])
+        self.assertIn(f"not run, its session failed: {self.tmp / 'b2.md'}", r.stdout)
+
+    def test_old_plugin_continue_is_still_picked_up(self):
+        # A 0.5 plugin knows only RELAY_NEXT and writes the same three lines.
+        r, calls = self.run_plan([self.handoff("part-2"), {}])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("branch", r.stdout)
 
     def test_handoff_from_another_run_is_ignored(self):
         other = self.tmp / "other-run-next"

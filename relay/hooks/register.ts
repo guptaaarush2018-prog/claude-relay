@@ -114,7 +114,7 @@ export const register: Register = on => {
       isDeferred: false,
       description: `Moves work to a fresh context so the old one stops being re-read. Writes your notes to a file and starts from them.
 kind "continue": when your turn ends, this conversation is replaced by your notes and the work resumes by itself (in this tab, or in a fresh session that relay-run starts in a headless run). Use it when relay says context is high, at a clean stopping point.
-kind "branch": a separate, self-contained piece of work opens in a new tab, which the user starts, and you carry on here. Use it when an easy piece worth roughly 5+ tool calls comes up; do smaller pieces yourself. Never branch work that edits files you are also editing.
+kind "branch": a separate, self-contained piece of work opens in a new tab, which the user starts, and you carry on here (in a headless run, relay-run runs it after this session ends). Use it when an easy piece worth roughly 5+ tool calls comes up; do smaller pieces yourself. Never branch work that edits files you are also editing.
 start "auto" (branch only): for when the user is away. The branch runs as a background session in dir instead of a tab, with no Enter needed, and writes its report to a log beside the notes.
 model: "sonnet" for clear edits, following a plan, or mechanical work. "opus" for unknown-cause bugs, design, or anything touching saves, money or security. If unsure, "opus".
 The fresh context has only your notes, so make them complete but under 500 words.`,
@@ -130,7 +130,7 @@ The fresh context has only your notes, so make them complete but under 500 words
           files: { type: 'string', description: 'Paths that matter, with line ranges, one per line' },
           next_steps: { type: 'string', description: 'What to do, in order, and how to tell it is done' },
           start: { type: 'string', enum: ['user', 'auto'], description: 'Branch only. Default "user"' },
-          dir: { type: 'string', description: 'Branch with start "auto": the folder to work in. Default: this project' },
+          dir: { type: 'string', description: 'Branch with start "auto", or any branch in a headless run: the folder to work in. Default: this project' },
         },
       },
     })
@@ -329,6 +329,23 @@ The fresh context has only your notes, so make them complete but under 500 words
       return {
         result: `Handoff saved to ${path}. When you end this turn, the conversation is replaced by those notes and work continues here by itself on ${model}. Tell the user that in one sentence and stop now; do no more work in this turn.`,
       }
+    }
+
+    // Under relay-run (0.6+) nobody can open a tab and a detached run would finish
+    // unseen, so the branch is queued in RELAY_BRANCHES and relay-run runs it, one
+    // session at a time, once this session's own chain is done. An older relay-run
+    // sets only RELAY_NEXT; then branches work as they always did.
+    const queue = await $.env.get('RELAY_BRANCHES')
+    if (queue) {
+      const where = input.dir || root
+      const log = path.replace(/\.md$/, '.log')
+      const line = [model, where, path, title].map(v => v.replace(/\s+/g, ' ')).join('\t')
+      const ran = await $.process.run(['sh', '-c', 'printf "%s\\n" "$1" >> "$0"', queue, line])
+      return ran.exitCode === 0
+        ? {
+            result: `Handoff saved to ${path}. This is a headless run, so no tab or background session opens: relay-run runs this branch on ${model} in ${where} after this session's work ends, one session at a time, and its log will be ${log}. Carry on with your own work and finish it; do not wait for the branch or look for its result, which will not exist before you are done.`,
+          }
+        : { deny: `Handoff saved to ${path}, but it could not be queued for relay-run: ${ran.stderr}` }
     }
 
     if (input.start === 'auto') {
