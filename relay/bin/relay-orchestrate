@@ -17,6 +17,9 @@ Before each cycle it also waits while the Mac is busy: 1-minute load above
 planner and workers run, too). After --load-wait-minutes it goes
 on with one worker.
 
+The orchestrator folder is --dir, else $RELAY_ORCHESTRATOR_DIR, else
+~/Developer/Orchestrator. It must hold a RULES.md.
+
 Start:  nohup relay-orchestrate > ~/Developer/Orchestrator/orchestrate.out 2>&1 &
 Stop:   touch ~/Developer/Orchestrator/STOP
 """
@@ -491,7 +494,8 @@ def main(argv=None):
     ap.add_argument("--load-wait-minutes", type=float, default=60,
                     help="most minutes to wait for the load to drop, then run one worker (default 60)")
     ap.add_argument("--until", help="stop after this local date or time, e.g. 2027-01-12 or 2027-01-12T18:00")
-    ap.add_argument("--dir", default=str(home / "Developer/Orchestrator"), help="orchestrator folder (default ~/Developer/Orchestrator)")
+    ap.add_argument("--dir", default=os.environ.get("RELAY_ORCHESTRATOR_DIR") or str(home / "Developer/Orchestrator"),
+                    help="orchestrator folder (default $RELAY_ORCHESTRATOR_DIR, else ~/Developer/Orchestrator)")
     ap.add_argument("--handoffs", default=str(home / ".claude/handoffs"), help="where notes files go (default ~/.claude/handoffs)")
     ap.add_argument("--usage", default=str(home / ".claude/relay/usage.json"), help="relay's usage reading")
     ap.add_argument("--dry-run", action="store_true", help="plan and check next.json, launch nothing; runs one cycle")

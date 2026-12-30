@@ -7,7 +7,7 @@
     {
       "name": "relay",
       "source": "./relay",
-      "description": "Picks the model per session and hands off before context gets expensive"
+      "description": "Picks the model per session, hands off before context gets expensive and warns when usage elsewhere eats your limit"
     },
     {
       "name": "workbench",

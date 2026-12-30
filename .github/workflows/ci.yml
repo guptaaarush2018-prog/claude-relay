@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # relay-orchestrate reads macOS load, memory and swap, so run where those exist.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: JSON manifests parse
+        run: |
+          for f in .claude-plugin/marketplace.json */.claude-plugin/plugin.json */hooks/hooks.json; do
+            python -m json.tool "$f" > /dev/null || exit 1
+          done
+      - name: Python scripts compile
+        run: |
+          for f in relay/bin/local-usage relay/bin/relay-orchestrate relay/bin/relay-usage \
+                   workbench/bin/code-edit workbench/bin/code-find plainspoken/bin/prose-check; do
+            python -c "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')" "$f" || exit 1
+          done
+      - name: Shell scripts parse
+        run: bash -n relay/bin/relay-run
+      - name: Tests
+        run: |
+          python -m unittest discover relay/tests
+          python -m unittest discover workbench/tests
+          python -m unittest discover plainspoken/tests
