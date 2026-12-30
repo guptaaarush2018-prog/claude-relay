@@ -7,6 +7,10 @@
 # "Tools: A, B" line in the notes adds, and no MCP servers but relay's own and any a
 # "MCP: name, name" line names (looked up in .mcp.json and ~/.claude.json). If a named server
 # can't be found, the worker gets the normal full start. Without RELAY_LEAN the command is unchanged.
+# A worker that calls mcp__relay__handoff kind "continue" writes its new notes' model, path and title
+# to the file named in RELAY_NEXT. When it exits 0, relay-run starts a fresh session on those notes
+# with the same folder and lean settings, up to RELAY_MAX_CONTINUES times (default 3). Past the cap
+# it exits 3 and prints the notes it did not run. Each session logs beside its own notes.
 set -u
 dry=0
 if [ "${1:-}" = --dry-run ]; then dry=1; shift; fi
@@ -16,6 +20,7 @@ title=${4:-$(basename "$notes" .md)}
 case $model in opus|sonnet) ;; *) echo "relay-run: model must be opus or sonnet" >&2; exit 2 ;; esac
 [ -d "$dir" ] || { echo "relay-run: no folder $dir" >&2; exit 2; }
 [ -f "$notes" ] || { echo "relay-run: no notes file $notes" >&2; exit 2; }
+case $notes in /*) ;; *) notes=$PWD/$notes ;; esac
 log=${notes%.md}.log
 # Read the notes' Tools: and MCP: lines before the cd, since NOTES may be a relative path.
 if [ "${RELAY_LEAN:-}" = 1 ]; then
@@ -23,9 +28,11 @@ if [ "${RELAY_LEAN:-}" = 1 ]; then
   servers=$(sed -n 's/^MCP:[[:space:]]*//p' "$notes" | head -n 1 | tr ',\r' '  ')
 fi
 cd "$dir" || exit 2
-prompt="[relay:$model] $title. Read $notes and carry out its next steps. Open only the files it names unless you need more. Nobody is at the keyboard: do not ask questions; decide and note the decision. Never push, publish, send, delete work or spend money. End with a short report: what you did, what you verified, what is left."
+prompt_for() { # MODEL TITLE NOTES
+  echo "[relay:$1] $2. Read $3 and carry out its next steps. Open only the files it names unless you need more. Nobody is at the keyboard: do not ask questions; decide and note the decision. Never push, publish, send, delete work or spend money. End with a short report: what you did, what you verified, what is left."
+}
 # Opus is the session model so that relay's tag can route down to Sonnet and escalate back.
-cmd=(claude -p "$prompt" --model opus --permission-mode auto)
+cmd=(claude -p "$(prompt_for "$model" "$title" "$notes")" --model opus --permission-mode auto)
 mcpfile=
 if [ "${RELAY_LEAN:-}" = 1 ]; then
   tools="Bash,Read,Edit,Write,Skill"
@@ -79,9 +86,36 @@ if [ $dry = 1 ]; then
   [ -n "$mcpfile" ] && rm -f "$mcpfile"
   exit 0
 fi
-"${cmd[@]}" > "$log" 2>&1
-code=$?
+# Only this run's own worker knows this file, so another run's handoff is never picked up.
+nextfile=$(mktemp "${TMPDIR:-/tmp}/relay-next.XXXXXX") || exit 2
+max=${RELAY_MAX_CONTINUES:-3}
+case $max in ''|*[!0-9]*) max=3 ;; esac
+n=0 code=0
+while :; do
+  : > "$nextfile"
+  RELAY_NEXT=$nextfile "${cmd[@]}" > "$log" 2>&1
+  code=$?
+  echo "relay-run: \"$title\" finished (exit $code). Log: $log"
+  { read -r nmodel; read -r nnotes; read -r ntitle; } < "$nextfile"
+  [ -n "${nnotes:-}" ] || break
+  if [ $code -ne 0 ]; then
+    echo "relay-run: stopped after exit $code; handoff notes not run: $nnotes"; break
+  fi
+  case ${nmodel:-} in opus|sonnet) ;; *) nmodel=$model ;; esac
+  if [ ! -f "$nnotes" ]; then
+    echo "relay-run: handoff notes missing: $nnotes" >&2; code=4; break
+  fi
+  if [ $n -ge "$max" ]; then
+    echo "relay-run: continuation cap ($max) reached; handoff notes not run: $nnotes" | tee /dev/stderr
+    code=3; break
+  fi
+  n=$((n + 1))
+  title=${ntitle:-$(basename "$nnotes" .md)} notes=$nnotes log=${nnotes%.md}.log
+  echo "relay-run: continuing ($n of $max) on $nmodel: $notes"
+  cmd[2]=$(prompt_for "$nmodel" "$title" "$notes")
+  nmodel= nnotes= ntitle=
+done
+rm -f "$nextfile"
 [ -n "$mcpfile" ] && rm -f "$mcpfile"
-echo "relay-run: \"$title\" finished (exit $code). Log: $log"
 tail -c 1500 "$log"
 exit $code

@@ -113,7 +113,7 @@ export const register: Register = on => {
       title: 'Hand off',
       isDeferred: false,
       description: `Moves work to a fresh context so the old one stops being re-read. Writes your notes to a file and starts from them.
-kind "continue": when your turn ends, this conversation is replaced by your notes and the work resumes in this tab by itself. Use it when relay says context is high, at a clean stopping point.
+kind "continue": when your turn ends, this conversation is replaced by your notes and the work resumes by itself (in this tab, or in a fresh session that relay-run starts in a headless run). Use it when relay says context is high, at a clean stopping point.
 kind "branch": a separate, self-contained piece of work opens in a new tab, which the user starts, and you carry on here. Use it when an easy piece worth roughly 5+ tool calls comes up; do smaller pieces yourself. Never branch work that edits files you are also editing.
 start "auto" (branch only): for when the user is away. The branch runs as a background session in dir instead of a tab, with no Enter needed, and writes its report to a log beside the notes.
 model: "sonnet" for clear edits, following a plan, or mechanical work. "opus" for unknown-cause bugs, design, or anything touching saves, money or security. If unsure, "opus".
@@ -315,6 +315,16 @@ The fresh context has only your notes, so make them complete but under 500 words
     await $.fs.write(path, `${body}\n`)
 
     if (kind === 'continue') {
+      // Under relay-run (claude -p) the process exits when this turn ends, so a
+      // prompt submitted after it never runs. relay-run names a file in
+      // RELAY_NEXT; it reads it after the exit and starts the next session.
+      const next = await $.env.get('RELAY_NEXT')
+      if (next) {
+        await $.fs.write(next, `${model}\n${path}\n${title.replace(/\s+/g, ' ')}\n`)
+        return {
+          result: `Handoff saved to ${path}. This is a headless run: when you end this turn the session exits, and relay-run starts a fresh session on ${model} from those notes. Write a short report of what this part did and stop now; do no more work in this turn.`,
+        }
+      }
       waiting = { model, title, notes: body }
       return {
         result: `Handoff saved to ${path}. When you end this turn, the conversation is replaced by those notes and work continues here by itself on ${model}. Tell the user that in one sentence and stop now; do no more work in this turn.`,

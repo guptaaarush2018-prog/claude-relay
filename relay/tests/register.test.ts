@@ -217,6 +217,20 @@ test('an auto branch starts relay-run in the background', async ($, on) => {
   expect(out).toContain('background session is running it')
 })
 
+test('under relay-run a continue handoff tells relay-run instead of compacting', async ($, on) => {
+  const s = engine(on, { env: { RELAY_NEXT: '/tmp/next.txt' } })
+  const out = JSON.stringify(await $.tool.call(handoff({ kind: 'continue', model: 'sonnet' }) as any))
+  const path = `/home/u/.claude/handoffs/${NOW}-fix-the-login-page.md`
+  expect(s.writes.map(w => w.path)).toEqual([path, '/tmp/next.txt'])
+  expect(s.writes[1]?.text).toBe(`sonnet\n${path}\nFix the Login Page!\n`)
+  expect(out).toContain('relay-run starts a fresh session on sonnet')
+  expect(out).not.toContain('by itself')
+  await $.turn.complete({ reason: 'answer', answer: 'ok', durationMs: 1, isAborted: false, turnId: 't1' } as any)
+  await new Promise(done => setTimeout(done, 20))
+  expect(s.ran.length).toBe(0)
+  expect(s.submitted.length).toBe(0)
+})
+
 test('a continue handoff compacts to the notes when the turn ends', async ($, on) => {
   const s = engine(on)
   const out = JSON.stringify(await $.tool.call(handoff({ kind: 'continue', model: 'opus' }) as any))

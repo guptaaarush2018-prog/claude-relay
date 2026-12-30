@@ -120,5 +120,107 @@ class RelayRunTest(unittest.TestCase):
         self.assertFalse(self.args_file.exists())
 
 
+# Plays one entry of FAKE_PLAN per call: write the given handoff to RELAY_NEXT (as the
+# handoff tool does), print, then exit with the given code. Each call's argv and
+# RELAY_NEXT are appended to FAKE_CALLS.
+PLAN_CLAUDE = """#!/usr/bin/env python3
+import json, os, sys
+calls = os.environ["FAKE_CALLS"]
+n = sum(1 for _ in open(calls)) if os.path.exists(calls) else 0
+plan = json.load(open(os.environ["FAKE_PLAN"]))
+step = plan[n] if n < len(plan) else {}
+with open(calls, "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "next": os.environ.get("RELAY_NEXT")}) + "\\n")
+h = step.get("handoff")
+if h:
+    notes = os.path.join(os.environ["FAKE_DIR"], h["slug"] + ".md")
+    open(notes, "w").write("# " + h["title"] + "\\n")
+    target = h.get("to") or os.environ["RELAY_NEXT"]
+    open(target, "w").write(h["model"] + "\\n" + notes + "\\n" + h["title"] + "\\n")
+print("session", n + 1, "ok")
+sys.exit(step.get("exit", 0))
+"""
+
+
+class ContinueTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        fake = bindir / "claude"
+        fake.write_text(PLAN_CLAUDE)
+        fake.chmod(0o755)
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        self.notes = self.tmp / "task.md"
+        self.notes.write_text("# task\nTools: Agent\n")
+        self.calls = self.tmp / "calls.jsonl"
+        self.env = {
+            "PATH": f"{bindir}:/usr/bin:/bin",
+            "HOME": str(self.tmp),
+            "TMPDIR": str(self.tmp),
+            "FAKE_CALLS": str(self.calls),
+            "FAKE_PLAN": str(self.tmp / "plan.json"),
+            "FAKE_DIR": str(self.tmp),
+        }
+
+    def run_plan(self, plan, **env):
+        (self.tmp / "plan.json").write_text(json.dumps(plan))
+        cmd = [str(SCRIPT), str(self.work), "opus", str(self.notes), "T"]
+        r = subprocess.run(cmd, env=dict(self.env, **env), capture_output=True, text=True)
+        calls = [json.loads(l) for l in self.calls.read_text().splitlines()] if self.calls.exists() else []
+        return r, calls
+
+    @staticmethod
+    def handoff(slug, model="sonnet", **kw):
+        return {"handoff": {"slug": slug, "model": model, "title": slug.upper(), **kw}}
+
+    def test_no_handoff_runs_once(self):
+        r, calls = self.run_plan([{}])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["next"])
+        self.assertNotIn("continuing", r.stdout)
+        self.assertTrue(r.stdout.rstrip().endswith("session 1 ok"))
+        self.assertFalse(Path(calls[0]["next"]).exists(), "pointer file is removed")
+
+    def test_one_handoff_then_finish(self):
+        r, calls = self.run_plan([self.handoff("part-2"), {}], RELAY_LEAN="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(calls), 2)
+        second = calls[1]["argv"]
+        nxt = self.tmp / "part-2.md"
+        self.assertTrue(second[1].startswith(f"[relay:sonnet] PART-2. Read {nxt} "))
+        self.assertEqual(second[2:], ["--model", "opus", "--permission-mode", "auto",
+                                      "--strict-mcp-config", "--tools", "Bash,Read,Edit,Write,Skill,Agent"])
+        self.assertEqual(calls[0]["argv"][2:], second[2:], "same lean settings as the first session")
+        self.assertIn("session 1 ok", (self.tmp / "task.log").read_text())
+        self.assertIn("session 2 ok", (self.tmp / "part-2.log").read_text())
+        self.assertIn(f"continuing (1 of 3) on sonnet: {nxt}", r.stdout)
+        self.assertTrue(r.stdout.rstrip().endswith("session 2 ok"), "the tail is the last session's")
+
+    def test_cap_stops_with_the_pending_notes(self):
+        plan = [self.handoff("a"), self.handoff("b"), self.handoff("c")]
+        r, calls = self.run_plan(plan, RELAY_MAX_CONTINUES="2")
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(len(calls), 3)
+        self.assertIn(f"cap (2) reached; handoff notes not run: {self.tmp / 'c.md'}", r.stdout)
+        self.assertIn("not run", r.stderr)
+
+    def test_failed_session_stops_the_chain(self):
+        r, calls = self.run_plan([self.handoff("a"), {**self.handoff("b"), "exit": 5}, {}])
+        self.assertEqual(r.returncode, 5)
+        self.assertEqual(len(calls), 2)
+        self.assertIn(f"stopped after exit 5; handoff notes not run: {self.tmp / 'b.md'}", r.stdout)
+
+    def test_handoff_from_another_run_is_ignored(self):
+        other = self.tmp / "other-run-next"
+        other.write_text("")
+        r, calls = self.run_plan([self.handoff("theirs", to=str(other))])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("theirs.md", other.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
