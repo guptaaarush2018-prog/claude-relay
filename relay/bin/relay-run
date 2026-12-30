@@ -93,7 +93,8 @@ case $max in ''|*[!0-9]*) max=3 ;; esac
 n=0 code=0
 while :; do
   : > "$nextfile"
-  RELAY_NEXT=$nextfile "${cmd[@]}" > "$log" 2>&1
+  # claude -p adds whatever is on stdin to the prompt, and dispatch's stdin is the first task's text.
+  RELAY_NEXT=$nextfile "${cmd[@]}" < /dev/null > "$log" 2>&1
   code=$?
   echo "relay-run: \"$title\" finished (exit $code). Log: $log"
   { read -r nmodel; read -r nnotes; read -r ntitle; } < "$nextfile"

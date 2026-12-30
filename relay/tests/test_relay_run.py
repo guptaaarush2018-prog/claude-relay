@@ -130,7 +130,7 @@ n = sum(1 for _ in open(calls)) if os.path.exists(calls) else 0
 plan = json.load(open(os.environ["FAKE_PLAN"]))
 step = plan[n] if n < len(plan) else {}
 with open(calls, "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "next": os.environ.get("RELAY_NEXT")}) + "\\n")
+    f.write(json.dumps({"argv": sys.argv[1:], "next": os.environ.get("RELAY_NEXT"), "stdin": sys.stdin.read()}) + "\\n")
 h = step.get("handoff")
 if h:
     notes = os.path.join(os.environ["FAKE_DIR"], h["slug"] + ".md")
@@ -167,7 +167,7 @@ class ContinueTest(unittest.TestCase):
     def run_plan(self, plan, **env):
         (self.tmp / "plan.json").write_text(json.dumps(plan))
         cmd = [str(SCRIPT), str(self.work), "opus", str(self.notes), "T"]
-        r = subprocess.run(cmd, env=dict(self.env, **env), capture_output=True, text=True)
+        r = subprocess.run(cmd, env=dict(self.env, **env), capture_output=True, text=True, input="TASK TEXT")
         calls = [json.loads(l) for l in self.calls.read_text().splitlines()] if self.calls.exists() else []
         return r, calls
 
@@ -194,6 +194,7 @@ class ContinueTest(unittest.TestCase):
         self.assertEqual(second[2:], ["--model", "opus", "--permission-mode", "auto",
                                       "--strict-mcp-config", "--tools", "Bash,Read,Edit,Write,Skill,Agent"])
         self.assertEqual(calls[0]["argv"][2:], second[2:], "same lean settings as the first session")
+        self.assertEqual([c["stdin"] for c in calls], ["", ""], "no session reads the task text on stdin")
         self.assertIn("session 1 ok", (self.tmp / "task.log").read_text())
         self.assertIn("session 2 ok", (self.tmp / "part-2.log").read_text())
         self.assertIn(f"continuing (1 of 3) on sonnet: {nxt}", r.stdout)
